@@ -7,7 +7,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { serializeMemorySpaces } from "@jarvis/contracts";
 import { runMigrations } from "@jarvis/core";
-import { startLeasedEmbeddedPostgres } from "@jarvis/core/testing";
+import { analyzeMigrations, definerAllowlist, loadManifest, readMigrationFiles, resolveClasses, rlsExemptTables, startLeasedEmbeddedPostgres } from "@jarvis/core/testing";
 
 /**
  * Remediering del 2 (JARVIS-073/076) - SCHEMA-INVARIANTER mot ekte Postgres:
@@ -19,6 +19,11 @@ import { startLeasedEmbeddedPostgres } from "@jarvis/core/testing";
  */
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BASELINE = join(HERE, "fixtures", "scope-fk-baseline.json");
+// WP-MC8a (K3): DEFINER-allowlisten kommer fra ÉN kilde - baseline-manifestet (`src/db/schema-classes.baseline.json`) pluss `-- jarvis-definer:`-annotasjonene i nye migrasjoner - i stedet for en
+// håndholdt liste. Listen over tabeller uten RLS-plikt (RLS_EXEMPT, B) er fortsatt en LITERAL blokk (NAS-gate-skriptet leser den fra kildeteksten), men sjekkes mot klassifiseringen (GLOBAL/PLATFORM).
+const MANIFEST = loadManifest();
+const ANALYSIS = analyzeMigrations(readMigrationFiles(fileURLToPath(new URL("../src/db/migrations", import.meta.url))), MANIFEST);
+const CLASSES = resolveClasses(MANIFEST, ANALYSIS, null).classes;
 
 let stop: (() => Promise<void>) | undefined;
 let admin: pg.Pool;
@@ -64,14 +69,9 @@ describe("A: SECURITY DEFINER med minste privilegium (JARVIS-073)", () => {
              has_function_privilege('jarvis_app', p.oid, 'EXECUTE') AS app_exec
         FROM pg_proc p JOIN pg_roles o ON o.oid = p.proowner
        WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef ORDER BY 1`);
-    expect(r.rows.map((x: { fn: string }) => x.fn)).toEqual([
-      "claim_next_task(text,integer,text[])",
-      "jarvis_list_all_tenant_ids(integer)",
-      "jarvis_list_business_tenant_ids(integer)",
-      "jarvis_session_grant_tenant(text)",
-      // D-395 (JARVIS-074): oppbevaringsfunksjonen (073) - samme invarianter (eid av jarvis_definer, låst search_path, ingen PUBLIC-EXECUTE).
-      "prune_operational_data(integer,integer,integer,integer,integer,integer)"
-    ]);
+    // Allowlisten (default deny): de 6 eksisterende funksjonene står i manifestet med begrunnelse (claim_next_task 007/035/083/084, katalogfunksjonene 023/052/053, retensjon 073 og 108);
+    // nye DEFINER-funksjoner krever `-- jarvis-definer: <signatur> reason="..."` i migrasjonen som lager dem.
+    expect(r.rows.map((x: { fn: string }) => x.fn)).toEqual([...definerAllowlist(MANIFEST, ANALYSIS)].sort());
     for (const row of r.rows as Array<{ fn: string; owner: string; rolsuper: boolean; rolbypassrls: boolean; proconfig: string[]; public_exec: boolean; app_exec: boolean }>) {
       expect(row.owner, row.fn).toBe("jarvis_definer");
       expect(row.rolsuper, row.fn).toBe(false);
@@ -160,7 +160,12 @@ describe("A: SECURITY DEFINER med minste privilegium (JARVIS-073)", () => {
 });
 
 describe("B/C: RLS-dekning og policyer (JARVIS-076)", () => {
-  /** Tabeller uten RLS - hver med begrunnelse. Ingen bærer en `tenant_id`-kolonne (tenant-eide rader MÅ ha RLS). */
+  /**
+   * Tabeller uten RLS - hver med begrunnelse. Ingen bærer en `tenant_id`-kolonne (tenant-eide rader MÅ ha RLS).
+   * KONTRAKT (WP-MC8a fiks-runde 1, funnet av finisher): blokken under er en LITERAL, håndholdt liste (nøklene har 4 mellomrom innrykk, og blokken avsluttes av en linje med 2 mellomrom
+   * og `};`), fordi NAS-akseptansen (`ops/acceptance/nas-hf1-hf2-gate.sh`, sjekk H03, og `ops/acceptance/test/nas-hf1-hf2-gate.test.mjs`) leser listen fra DENNE kildeteksten. Gjør den
+   * aldri om til et beregnet uttrykk. Den må være IDENTISK med GLOBAL/PLATFORM i klassifiseringen (testet under): en ny GLOBAL/PLATFORM-tabell i en migrasjon > 148 må også føres her.
+   */
   const RLS_EXEMPT: Record<string, string> = {
     capabilities: "global kapabilitetsregister (tool_id/action -> klasse), ingen tenant-data; jarvis_app har kun SELECT",
     evolution_change_ledger: "globalt append-only endringsregister for selvendring (EV-0, D-408); hash-kjede + trigger, jarvis_app har kun SELECT/INSERT",
@@ -172,6 +177,12 @@ describe("B/C: RLS-dekning og policyer (JARVIS-076)", () => {
     situation_domain_pauses: "global domene-pause satt av eier (D-163)",
     telegram_poll_state: "global holdbar getUpdates-offset per bot (infrastruktur, D-374), ikke tenant-data"
   };
+  /** Klassifiseringens syn (baseline + `-- jarvis-class:`-annotasjoner): GLOBAL/PLATFORM-tabellene med begrunnelse fra manifestets `class_notes`. */
+  const CLASSIFIED_EXEMPT: Record<string, string> = rlsExemptTables(MANIFEST, CLASSES);
+
+  it("den håndholdte RLS_EXEMPT-listen (leses av NAS-gate-skriptet) er IDENTISK med GLOBAL/PLATFORM i klassifiseringen: ingen drift i noen retning", () => {
+    expect(Object.keys(RLS_EXEMPT).sort()).toEqual(Object.keys(CLASSIFIED_EXEMPT).sort());
+  });
 
   it("hver tabell i public har FORCE RLS eller står i den begrunnede unntakslisten - og unntakene bærer ingen tenant_id", async () => {
     const r = await admin.query(`
@@ -179,8 +190,20 @@ describe("B/C: RLS-dekning og policyer (JARVIS-076)", () => {
              EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped) AS has_tenant
         FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' ORDER BY 1`);
     const unprotected = (r.rows as Array<{ relname: string; forced: boolean; has_tenant: boolean }>).filter((x) => !x.forced);
+    // EKSAKT likhet (som før WP-MC8a; fiks-runde 1, L5): mengden tabeller uten FORCE RLS er NØYAKTIG mengden GLOBAL/PLATFORM-tabeller. En tabell uten RLS som ikke er klassifisert
+    // slik er rødt, og et FORELDET unntak (en GLOBAL/PLATFORM-tabell som har fått FORCE RLS) er også rødt: da skal unntaket fjernes/omklassifiseres bevisst.
     expect(unprotected.map((x) => x.relname).sort()).toEqual(Object.keys(RLS_EXEMPT).sort());
     for (const row of unprotected) expect(row.has_tenant, `${row.relname} har tenant_id uten RLS`).toBe(false);
+  });
+
+  it("hvert unntak har en EGEN skriftlig begrunnelse for akkurat den tabellen (frosne tabeller: class_notes i manifestet; nye: annotasjonen)", () => {
+    const frozenExempt = Object.entries(CLASSIFIED_EXEMPT).filter(([table]) => MANIFEST.class_notes[table] !== undefined);
+    expect(frozenExempt.length).toBe(9);
+    for (const [table, reason] of frozenExempt) {
+      expect(reason.length, table).toBeGreaterThan(40);
+      expect(reason, table).toMatch(/^(GLOBAL|PLATFORM):/);
+    }
+    expect(new Set(frozenExempt.map(([, reason]) => reason)).size, "ingen delt, identisk begrunnelse").toBe(frozenExempt.length);
   });
 
   it("unntakene er minst mulig eksponert for jarvis_app (ingen TRUNCATE/REFERENCES/TRIGGER; schema_migrations/capabilities kun SELECT)", async () => {

@@ -1,9 +1,20 @@
 import type pg from "pg";
 import { z } from "zod";
 import type { CapabilityClass, IdentityContext, JobContract, JsonValue, TrustLevel } from "@jarvis/contracts";
-import { withTenantTransaction, writeAudit } from "@jarvis/core";
+import { clipRedacted, redactForLog, withTenantTransaction, writeAudit } from "@jarvis/core";
 import { UnsafeVendorUrlError, guardedFetch } from "./url-safety.ts";
+import { currentCallSignal, detachFromCallSignal, invokeWithCallSignal, toolCallAbortEnabled } from "./call-signal.ts";
+import { currentModelScope, runWithModelScope } from "./model-scope.ts";
 import { assessClassDPipeline, isClassDExempt, isNotFoundError, ownerStepUpDenial, type ClassDNotifier, type ClassDPipelineOptions } from "./class-d-pipeline.ts";
+import { CLASS_C_READ_TIMEOUT_MS, isClassCReadAllowed, requestDigestOf, type ClassCMode, type ClassCPipeline } from "./class-c-pipeline.ts";
+import { isIndeterminateTransportError, transportErrorKind } from "./transport-errors.ts";
+import { isPolicyDenied } from "./policy-denied.ts";
+import { isFinancialNamespace } from "./tool-manifest.ts";
+import type { AutonomyBindability } from "./autonomy-bindable.ts";
+import {
+  IDEMPOTENCY_KEY_INVALID_PREFIX, IDEMPOTENCY_KEY_REQUIRED, IDEMPOTENCY_KEY_REUSE_MISMATCH, REQUEST_DIGEST_INVALID_PREFIX, digestForRequest, idempotencyKeyProblem, judgeKeyReuse, requestDigestMode, shortFingerprint, type RequestDigestMode
+} from "./request-digest-gate.ts";
+import { LEDGER_FINALIZE_LOST, RESERVED_AT_RETURNING, ledgerReconcileFlagOn, reservedAtGuard, reservedAtOf } from "./ledger-reservation.ts";
 import { isSelfRecoveryAction, type OwnerControls, type PolicyGateway } from "@jarvis/policy";
 
 /**
@@ -17,6 +28,13 @@ export type SecretSourceHealth = "healthy" | "unavailable" | "unconfigured";
  * kall), og derfor ble «Infisical nede» vist som «ikke konfigurert» med status OK i kontrollsenteret.
  */
 export type SecretPresence = "present" | "absent" | "unknown";
+
+/** WP-K (D-471, JARVIS-054): korrelasjonen som følger en revisjonsrad: oppgave-/spor-ID fra kalleren og ID-en til Policy Gateway-avgjørelsen som førte til raden. */
+interface AuditCorrelation {
+  task_id?: string;
+  trace_id?: string;
+  policy_decision_id?: string;
+}
 
 /** Secrets bak adapter (D-16): env/SOPS nå; Infisical/OpenBao (Q-05, krever Docker) senere. */
 export interface SecretProvider {
@@ -310,21 +328,57 @@ export interface ToolInvocationContext {
    */
   servingModel?: { provider: string; model: string };
   /**
-   * D-449 (Q-50): hvem som skrev innholdet i `parameters`. `owner_direct` = den deterministiske hurtigbanen der parameterne er eierens EGNE ord, ordrett (ingen modell har
-   * formulert eller omskrevet dem; `main.ts` sin `delegateBackground`). Settes KUN av trusted kode i kallerens `ToolGateway.execute()`-kall, ALDRI fra `parameters` -
-   * SAMME disiplin som `servingModel`. Mangler både denne og `servingModel` (f.eks. en eier-godkjent bekreftelse som utfører et modellskrevet kall senere), er innholdets opphav
+   * D-449 (Q-50): hvem som skrev innholdet i `parameters`. `owner_direct` = parameterne er eierens EGNE ord, ordrett (ingen modell har formulert eller omskrevet dem). Settes KUN av trusted kode i
+   * kallerens `ToolGateway.execute()`-kall, ALDRI fra `parameters` - SAMME disiplin som `servingModel`. Nøyaktig TO godkjente setter-steder i produksjonskoden (låst av `d449-delegated-tool-jobs-cloud.test.ts`):
+   * (1) hurtigbanen i `main.ts` (`delegateBackground`, kun når samtalemotoren sa cloudAllowed), og (2) dashbord-ruten `POST /governance/mutate` i `server.ts` (WP-H1, proveniens på styringsjournalen) - KUN etter løst
+   * grant, KUN for den suverene eieren (`ownerGate`) OG kun når grantet er en enhetssignert økt fra en eier-kanal (`ownerStepUpDenial(identity) === undefined`, gjennomgang L3): en svak/passiv/aktiv økt eller en
+   * tale-/Telegram-kanal får aldri attesten. Mangler både denne og `servingModel` (f.eks. en eier-godkjent bekreftelse som utfører et modellskrevet kall senere), er innholdets opphav
    * UKJENT, og en transport som bruker opphavet til å åpne en dyrere/mer eksponert rute må da regne det som ikke betrodd (fail-closed).
    */
   contentOrigin?: "owner_direct";
+  /**
+   * WP-N1 (fiks-runde 1, F-A2): innholdet i `parameters` stammer fra en tur som er LÅST til SECRET_RESTRICTED (D-378: helse/finans, kun lokal modell). En transport som oppretter varig tilstand ut fra kallet (i dag: `tasks.delegate_background_task`,
+   * som bærer det som `restricted_origin` i jobbkontrakten, så leveringen av resultatet lagres begrenset i samtalen) må ikke la den miste dette merket. Settes KUN av trusted kode i kallerens `ToolGateway.execute()`-kall, ALDRI fra
+   * `parameters` - SAMME disiplin som `servingModel`/`contentOrigin`. Nøyaktig TO godkjente setter-steder i produksjonskoden (låst av `wpn1-job-delivery.test.ts`): (1) hurtigbanen i `main.ts` (`delegateBackground`, kun når samtalemotoren
+   * har avgjort at ruten er låst), (2) `MeshToolExecutor` (videreformidler `TurnContext.restricted`, satt av samtalemotoren når turen er låst). Uten dem (vakten AV) er det aldri satt, og alt er som før N1.
+   */
+  restrictedOrigin?: true;
+  /**
+   * WP-K (D-471, JARVIS-054): korrelasjons-ID-ene fra det YTRE kallet (`ToolGateway.execute({ task_id, trace_id })`), slik at en transport som gjør NØSTEDE gateway-kall (f.eks. `business.sync_business_events`,
+   * som leser Gmail/Calendar som `person_id: "system"`) kan bære dem videre til revisjonsradene og policy-avgjørelsene det nøstede kallet gir. Settes KUN av gatewayen, aldri fra `parameters`.
+   */
+  task_id?: string;
+  trace_id?: string;
+  /**
+   * WP-G2 (D-464, fiks-runde A-L12): gatewayens idempotensnøkkel for DETTE kallet (klasse C/D krever den), slik at en transport hvis leverandør støtter idempotensnøkkel kan sende SAMME nøkkel videre i stedet for å finne på en ny
+   * (en leverandør-side dobbeltkommando hindres da også utenfor Jarvis' ledger). Settes KUN av gatewayen fra `request.idempotency_key`, aldri fra `parameters`. Mangler for kall uten nøkkel (klasse A).
+   */
+  idempotency_key?: string;
+  /**
+   * WP-AUTH2a (N-2): `enforce` når DETTE mutasjonskallet kjøres av klasse C-pipelinen i modus `enforce` (en klasse C-handling med adapter). Settes KUN av gatewayen, KUN på mutasjonskallet og KUN i `enforce`, aldri fra `parameters`.
+   * Mangler helt med flagget AV, i `observe` (UTFALLSNØYTRAL: lead-valg) og for alle kall utenfor pipelinen: konteksten er da nøyaktig som på main. En transport som har en egen, enforce-avhengig oppførsel (i dag: `GithubTransport.create_pr`,
+   * 422-oppslaget fra B-L3) kjører den KUN når feltet er satt, så flagg AV og observe er atferdslikt main også i transporten.
+   */
+  classCPipeline?: "enforce";
 }
 
-/** Transport per integrasjon: ekte HTTP i drift, kontrollert fake i test. */
+/**
+ * Transport per integrasjon: ekte HTTP i drift, kontrollert fake i test.
+ *
+ * WP-K (D-471, JARVIS-018): `signal` er gatewayens avbruddssignal for DETTE kallet - det avbrytes når `ToolDefinition.timeout_ms` slår inn (se `call-signal.ts`). Kontrakten:
+ *  - en transport som gjør nettverkskall via `guardedFetch` uten eget `signal` får signalet AUTOMATISK (ambient kontekst) - den trenger ikke gjøre noe, men RETRY-/POLL-løkker må sjekke
+ *    `throwIfAborted()` før hvert nytt forsøk og vente med `abortableSleep()`;
+ *  - en transport med EGEN I/O (prosess, database, egen `fetch`, eget `signal`) MÅ selv koble `signal ?? currentCallSignal()` til I/O-en (se Docker-, Postgres-drift-, nettleser- og annonse-transportene);
+ *  - etter at signalet er avbrutt skal INGEN ny forespørsel sendes (aldri en automatisk retry av en ikke-idempotent POST etter tidsavbrudd - utfallet er da UKJENT og gatewayen har merket raden `unverified`).
+ * Parameteren er valgfri: transporter som ikke gjør ekstern I/O (databasebaserte domenetransporter) kan la den stå ureferert, og eldre kallere uten signal er uendret.
+ */
 export interface ToolTransport {
   invoke(
     action: string,
     parameters: Record<string, JsonValue>,
     credential: string,
-    context: ToolInvocationContext
+    context: ToolInvocationContext,
+    signal?: AbortSignal
   ): Promise<{ external_id?: string; data?: JsonValue }>;
 }
 
@@ -475,7 +529,31 @@ export interface ToolDefinition {
    * ikke gatewayen eieren, og flagget har ingen effekt - som resten av eier-bindingen). Avslag: `owner_only`. Gatewayens egne preflight-/readback-lesinger går direkte via transporten og påvirkes ikke.
    */
   owner_only?: boolean;
+  /**
+   * WP-G4b K1 (Q-75 pkt 11, JARVIS-115 m, D-484): eksplisitt, BEGRUNNET samtykke til at handlingen kan BINDES til autonom ACT (`situation_autonomy_policies`) og utføres av situasjonsmotoren uten et menneske i løkka.
+   * DEFAULT-DENY: utelatt = IKKE bindbar. Bindingen avvises ved bind-tid og nektes ved utførelse; de fysiske navnerommene (`home-assistant`, `car`) er stengt uansett hva som står her.
+   * Se `autonomy-bindable.ts` for begrunnelsen, kravene og de manifestinvariantene som feller en feilmerket definisjon. Påvirker ikke hvordan handlingen utføres (risikoklasse, step-up, D-kjede) - kun OM den kan bindes.
+   */
+  autonomy_bindable?: AutonomyBindability;
+  /**
+   * WP-T1 K4 (JARVIS-102, Q-65 pkt 1): handlingens KRAV til idempotensnøkkel.
+   *  - `required` = hvert kall MÅ bære en `idempotency_key` (sideeffekter som ikke er idempotente av natur: penger, utsendelse, skriv mot ekstern leverandør, sletting). Håndheves av gatewayen
+   *    (`idempotency_key_required`) når `JARVIS_TOOL_REQUEST_DIGEST=enforce`; i `observe` kun en revisjonsrad.
+   *  - `optional` = nøkkel brukes (ledger) når den oppgis, kreves ikke.
+   *  - `none`     = ikke aktuelt (ren lesing, eller en handling som er idempotent av natur): erklært, aldri krevd.
+   * UTELATT = som før WP-T1: kun styrt klasse D krever nøkkel (`class_d_idempotency_key_required`). Produksjonsregisteret får verdien satt fra den deterministiske listen i `idempotency-requirements.ts`;
+   * en test feller en NY skrivehandling som ikke tar stilling.
+   */
+  idempotency?: IdempotencyMode;
+  /**
+   * WP-T1 K1: toppnivåfelt i `parameters` som IKKE skal inngå i `request_digest` (i tillegg til `idempotency_key`). Brukes for felt som bærer en hemmelighet (digesten er et usaltet avtrykk og skal ikke
+   * kunne brukes til å gjette en lav-entropi-verdi) - f.eks. `owner_controls.set_connector_credential.value`. Konsekvens: en endring av akkurat dette feltet under samme nøkkel gir IKKE `idempotency_key_reuse_mismatch`.
+   */
+  digest_exclude_parameters?: readonly string[];
 }
+
+/** WP-T1 K4: se `ToolDefinition.idempotency`. */
+export type IdempotencyMode = "required" | "optional" | "none";
 
 /**
  * WP-F1: en transport som VET at leverandørutfallet er ukjent (tidsavbrudd/nettverk/5xx etter at et kall kan ha nådd leverandøren) kaster en feil som begynner med
@@ -488,9 +566,56 @@ export function isOutcomeUnknownMessage(message: string): boolean {
   return message === "tool_timeout" || message.startsWith(OUTCOME_UNKNOWN_PREFIX);
 }
 
+/**
+ * WP-K (uavhengig delta-review L-1): ÉN felles definisjon av hvilke `ToolResult.reason`-strenger som betyr at utfallet av leverandørkallet er UKJENT (kallet KAN ha blitt utført) - for forbrukere av resultatet
+ * (infra-journalen i `modules/incidents`, feilforklaringen til modellen). Ledgeren lagrer ukjent utfall som `unverified`, men det første kallets SVAR bærer `tool_failed:tool_timeout` /
+ * `tool_failed:outcome_unknown:...` (kun replay-svaret er `postcondition_unverified:tool_timeout_outcome_unknown`), og en retry mot en reservert rad gir `execution_in_flight_or_outcome_unknown`.
+ * Forbrukere som la disse i «feilet»-bøtta (FAILED / retry «later») fortalte ledgeren og journalen to forskjellige historier om samme kall. Endrer ingen `postcondition_reason`-streng (11 testfiler og
+ * produksjonskode er festet til dem); dette er kun en klassifisering av strengene som finnes.
+ */
+export function isUnknownOutcomeReason(reason: string): boolean {
+  return reason === "execution_in_flight_or_outcome_unknown"
+    || reason === "tool_failed:tool_timeout"
+    || reason.startsWith(`tool_failed:${OUTCOME_UNKNOWN_PREFIX}`)
+    || reason.startsWith("postcondition_unverified:tool_timeout")
+    || reason.startsWith("postcondition_unverified:ledger_finalize_failed");
+}
+
+/**
+ * WP-T1 K6 (JARVIS-105): leverandøren AKSEPTERTE mutasjonen, men etterbetingelsen kunne ikke bekreftes eller holdt ikke (`postcondition_mismatch`, `postcondition_unverified:readback_failed`/`:target_missing`/`:predicate_error`/
+ * `:no_provider_id`, ...): ledgeren står `unverified`. Utfallet er da ikke «feilet» (ingenting skjedde) - handlingen KAN være utført, og tilstanden er ikke bekreftet. Journalen for Docker-mutasjoner (`modules/incidents`)
+ * brukte tidligere `isUnknownOutcomeReason` alene og skrev slike utfall som FAILED; den bruker nå denne i tillegg. Endrer ingen `postcondition_reason`-streng og ikke `isUnknownOutcomeReason` (andre forbrukere er festet til den).
+ */
+export function isAcceptedButUnverifiedReason(reason: string): boolean {
+  return reason.startsWith("postcondition_");
+}
+
+/**
+ * WP-K (review M1): klasse C/D-mutasjoner som IKKE er idempotente hos leverandøren (`idempotent_external: false`). En uavklart transportfeil (`TimeoutError`/`AbortError`, nullstilt socket etter sending, `fetch failed`)
+ * betyr at leverandøren KAN ha utført mutasjonen - da er utfallet ukjent (`unverified`), aldri `failed`, ellers re-armer et samme-nøkkel-replay raden og sender POST-en en gang til. Klasse A (lesing) har ingen ledger,
+ * idempotente mutasjoner tåler en retry, og klasse B (intern/reversibel bokføring og varsler) er bevisst utenfor (se runbook).
+ */
+function mayDuplicateOnRetry(definition: Pick<ToolDefinition, "capability_class" | "idempotent_external">): boolean {
+  return (definition.capability_class === "C" || definition.capability_class === "D") && definition.idempotent_external === false;
+}
+
 /** Årsakskoder fra en validator havner i avslagsårsaken og audit - kun et trygt tegnsett og en kort lengde. */
 function sanitizeReasonCode(reason: string): string {
   return reason.replace(/[^A-Za-z0-9_:.-]/g, "_").slice(0, 80);
+}
+
+/**
+ * WP-T1 (K3): revisjonsdetaljen for en gjenbrukt nøkkel (kun korte avtrykk og kodede felt, aldri nøkkelen, parametrene eller digesten i fulltekst). Delt av den atomiske avgjørelsen i reserve-transaksjonen og den tidlige avvisningen
+ * før godkjenningens nonce brennes (fiks-1, A-L2), slik at begge skriver nøyaktig samme rad.
+ */
+function keyReuseDetail(
+  mode: RequestDigestMode, ledgerKey: string, digest: string, stored: { tool_id: string; action: string; status: string; request_digest: string | null }
+): Record<string, unknown> {
+  return {
+    mode, key_fp: shortFingerprint(ledgerKey), request_digest_fp: shortFingerprint(digest),
+    stored_digest_fp: stored.request_digest === null ? null : shortFingerprint(stored.request_digest),
+    stored_tool_id: stored.tool_id.slice(0, 80), stored_action: stored.action.slice(0, 80), stored_status: stored.status
+  };
 }
 
 /**
@@ -521,9 +646,67 @@ export interface CredentialBinding {
   internalRefs: ReadonlySet<string>;
 }
 
+/**
+ * WP-N1 (Q-64 pkt 3, K6): UTFØRELSESLÅS for finansverktøyene (`finance`, `finance_*`, se `isFinancialNamespace`). Finansdata er SECRET_RESTRICTED (D-378: kun lokal modell). De eksisterende finansverktøyene hadde bare en
+ * UTVALGSLÅS (en tur som VELGER dem blir låst lokalt), men `MeshToolExecutor` sjekker bare flate-tildelingen: en skymodell som likevel kaller et ikke-valgt `finance_*`-verktøy (hallusinert eller injisert kall) omgikk den.
+ * Når dette valget er satt, nektes kall der `servingModel` (stemplet av adapteren, aldri fra parametere) er en SKYMODELL ELLER en ukjent modell - FØR policy og transport (ingenting hentes, ingenting utføres), med en vanlig
+ * `tool.denied`-revisjonsrad (årsakskode, aldri innhold). Uten `servingModel` (eierens egne HTTP-ruter, `/control`, eier-godkjente bekreftelser: ingen modell i løkka) er oppførselen uendret, og en LOKAL modell får
+ * hele resultatet (D-378 pkt 2). Uten valget (flagg AV) er gatewayen identisk med main.
+ */
+export interface FinanceExecutionLock {
+  /**
+   * Er modellen som betjener kallet LOKAL? I drift: leverandørregisterets `locality` (`!servedByCloudModel`, apps/api). FAIL-CLOSED: utelatt, et kast, en ikke-`true` verdi eller en `servingModel` uten gyldig leverandørnavn
+   * regnes som SKY.
+   */
+  servedLocally?: (model: { provider: string; model: string }) => boolean;
+}
+
+/** WP-N1: årsakskoden for en finansnektelse (revisjonsraden og modellens forklaring, `tool-failure.ts`). Ingen tall, id-er eller leverandørnavn. */
+export const FINANCE_WITHHELD_REASON = "finance_withheld_from_cloud_model";
+
 export interface ToolGatewayOptions {
   classDPipeline?: ClassDPipelineOptions;
   credentialBinding?: CredentialBinding;
+  /** WP-N1 (K6): utførelseslås for finansverktøyene mot skymodeller. Utelatt = av (identisk med main). */
+  financeExecutionLock?: FinanceExecutionLock;
+  /** WP-T1 (K3/K4): modus for forespørselsavtrykk og nøkkelkrav. Utelatt = leses fra `JARVIS_TOOL_REQUEST_DIGEST` ved hvert kall (standard `off` = identisk med main). Tester kan sette den eksplisitt. */
+  requestDigestMode?: RequestDigestMode;
+  /**
+   * WP-T1 fiks-1 (B-F2/B-F3): binder ferdigstillingen av en ledger-rad til kallets EGEN reservasjon (`ledger-reservation.ts`). Utelatt = følger `JARVIS_TOOL_LEDGER_RECONCILE` (leses ved hvert kall; kun `on` binder): uten avstemming kan ingen annen enn
+   * kallet selv flytte en `reserved`-rad, og SQL-en er da byte-lik main. Tester kan sette den eksplisitt.
+   */
+  ledgerReservationBinding?: boolean;
+  /** WP-AUTH2a (JARVIS-014): deterministisk klasse C-behandling (preflight, før/etter-diff, rollback-plan, forsterket audit) for handlinger med adapter. Utelatt eller modus `off` = identisk med main. */
+  classCPipeline?: ClassCPipeline;
+}
+
+/**
+ * Forespørselen til `ToolGateway.execute()`. Trukket ut av metodesignaturen (WP-N1b) uten endring av felt eller semantikk, så den tynne `execute()` (som setter den modell-stemplede konteksten) og `executeCall` (den uendrede
+ * kroppen) deler ÉN type.
+ */
+export interface ToolExecuteRequest {
+  identity: IdentityContext;
+  tool_id: string;
+  action: string;
+  parameters: Record<string, JsonValue>;
+  idempotency_key?: string;
+  approval?: unknown;
+  /** Delegert jobb: verktøyet MÅ stå i kontraktens allowed_tools. */
+  jobContract?: JobContract;
+  /** D-317: se `ToolInvocationContext.servingModel` sitt filhode. WP-N1b: med begrenset-vakten på arves den av nøstede kall (`model-scope.ts`). */
+  servingModel?: { provider: string; model: string };
+  /** D-449: se `ToolInvocationContext.contentOrigin` sitt filhode (kun trusted kode setter den). */
+  contentOrigin?: "owner_direct";
+  /** WP-N1 (F-A2): se `ToolInvocationContext.restrictedOrigin` (kun trusted kode setter den). */
+  restrictedOrigin?: true;
+  /** D-394 (JARVIS-054): korrelasjons-ID-er som følger HVER audit-rad for dette kallet. */
+  task_id?: string;
+  trace_id?: string;
+  /**
+   * WP-G2 (fiks-runde A-L7): kalles etter at klasse D-varslingen er FORSØKT, med `notified` og en kort, sanert feilkode. Resultatformen er uendret (også for MISMATCH/UKJENT, der varslingsstatus ellers ikke fantes
+   * på resultatet), så eksisterende kallere og tester påvirkes ikke. Kun trusted kode setter den; en feil i observatøren bryter aldri kjeden.
+   */
+  onClassDNotification?: (status: { notified: boolean; error: string | null }) => void;
 }
 
 /** Parameterfelt som er identitet/scope - utledes av den autentiserte identiteten, aldri av en modell- eller klientverdi. */
@@ -561,9 +744,17 @@ export class ToolGateway {
   ) {
     this.classDPipeline = options?.classDPipeline;
     this.classDNotifier = options?.classDPipeline?.notifier;
+    this.classCPipeline = options?.classCPipeline;
   }
 
   private readonly classDPipeline: ClassDPipelineOptions | undefined;
+
+  private readonly classCPipeline: ClassCPipeline | undefined;
+
+  /** WP-AUTH2a: modusen til klasse C-pipelinen i DENNE prosessen (`off` når den ikke er koblet inn) - for oppstartslogg og kontrollsenter. */
+  classCMode(): ClassCMode {
+    return this.classCPipeline?.mode ?? "off";
+  }
 
   private classDNotifier: ClassDNotifier | undefined;
 
@@ -661,41 +852,70 @@ export class ToolGateway {
     return [...this.tools.values()];
   }
 
-  async execute(request: {
-    identity: IdentityContext;
-    tool_id: string;
-    action: string;
-    parameters: Record<string, JsonValue>;
-    idempotency_key?: string;
-    approval?: unknown;
-    /** Delegert jobb: verktøyet MÅ stå i kontraktens allowed_tools. */
-    jobContract?: JobContract;
-    /** D-317: se `ToolInvocationContext.servingModel` sitt filhode. */
-    servingModel?: { provider: string; model: string };
-    /** D-449: se `ToolInvocationContext.contentOrigin` sitt filhode (kun trusted kode setter den). */
-    contentOrigin?: "owner_direct";
-    /** D-394 (JARVIS-054): korrelasjons-ID-er som følger HVER audit-rad for dette kallet. */
-    task_id?: string;
-    trace_id?: string;
-  }): Promise<ToolResult> {
+  /**
+   * WP-N1b (JARVIS-116 b, K1): inngangen til ALLE verktøykall. Tynn omslag rundt `executeCall` (den uendrede kroppen) som setter den MODELL-STEMPLEDE KONTEKSTEN (`model-scope.ts`) ÉN gang når et modellstyrt kall starter,
+   * slik at NØSTEDE `execute()`-kall (en transport som selv kaller gatewayen) arver modellen og utførelseslåsen for `finance*` ser den sentralt - uten at hver tjeneste må holde tilbake selv.
+   *  - VAKT AV (`financeExecutionLock` utelatt = begrenset-vakten er AV): går rett til `executeCall` med uendret forespørsel - ingen skop, ingen arvet modell, identisk med main.
+   *  - INGEN MODELL (eierens HTTP-ruter, `/control`, eier-godkjent bekreftelse; hverken eksplisitt eller arvet): ingen skop - eieren får alt som før.
+   *  - ET SKYSKOP KAN ALDRI LØSNES: er det ytre kallet betjent av sky/ukjent, gjelder DEN modellen for alle nøstede kall, selv om et nøstet kall oppgir en lokal. Et lokalt skop kan strammes inn (nøstet kall oppgir sky).
+   *  - Lokalitetsvedtaket (`cloud`) tas HER, ÉN gang, med den ene regelen (`servedByCloud` -> `FinanceExecutionLock.servedLocally`, i drift `financeLockServedLocally`; fail-closed) og ligger i skopet for alle lesere.
+   */
+  execute(request: ToolExecuteRequest): Promise<ToolResult> {
+    // Hele omslaget står i `try`: en feil (også en løsrevet `execute` uten `this`) er en AVVISNING som før N1b (`execute` var `async`), aldri et synkront kast. Vakt AV returnerer fortsatt kroppens eget løfte uendret (ingen `await`, ingen ekstra tick).
+    try {
+      const lock = this.options?.financeExecutionLock;
+      if (lock === undefined) return this.executeCall(request);
+      const ambient = currentModelScope();
+      // `!== undefined` (ikke `??`): en `null`/uleselig verdi er IKKE «ingen modell» - den regnes som sky av `servedByCloud` (fail-lukket), akkurat som finanslåsen i `executeCall` alltid har gjort. Kun fraværet av en modell gir arv/full tilgang.
+      const model = ambient?.cloud === true ? ambient.servingModel : (request.servingModel !== undefined ? request.servingModel : ambient?.servingModel);
+      if (model === undefined) return this.executeCall(request);
+      const cloud = ambient?.cloud === true || this.servedByCloud(model, lock);
+      const effective: ToolExecuteRequest = model === request.servingModel ? request : { ...request, servingModel: model };
+      return runWithModelScope({ servingModel: model, cloud }, () => this.executeCall(effective));
+    } catch (err) {
+      return Promise.reject(err); // som før: en feil i kallet er en avvisning, aldri et synkront kast
+    }
+  }
+
+  private async executeCall(request: ToolExecuteRequest): Promise<ToolResult> {
     const definition = this.get(request.tool_id, request.action);
     const corr = { ...(request.task_id !== undefined ? { task_id: request.task_id } : {}), ...(request.trace_id !== undefined ? { trace_id: request.trace_id } : {}) };
+    // WP-K (D-471, JARVIS-054): ID-en til Policy Gateway-avgjørelsen som førte til dette kallet står i HVER revisjonsrad herfra (`payload.policy_decision_id`), og avslag
+    // etter policy (rate limit, frys, credential, preflight ...) bærer den samme ID-en - «policy sa ALLOW, men porten X stoppet det» kan rekonstrueres. Før policy finnes ingen avgjørelse (ingen ID).
+    let policyDecisionId: string | undefined;
+    const auditPayload = (payload: Record<string, unknown> = {}): Record<string, unknown> =>
+      policyDecisionId === undefined ? payload : { ...payload, policy_decision_id: policyDecisionId };
+    const deny = (reason: string, extra?: Record<string, unknown>): Promise<ToolResult> =>
+      this.deny(request, reason, { ...corr, ...(policyDecisionId !== undefined ? { policy_decision_id: policyDecisionId } : {}) }, extra);
+    // WP-K (D-471, JARVIS-018): et NØSTET kall (en transport som selv kaller `execute()`, f.eks. `support.reply` -> `email.send`) startes aldri på vegne av et ytre kall som allerede er avbrutt/tidsavbrutt -
+    // ellers kunne en forlatt transport utføre en mutasjon ETTER at det ytre kallet er meldt «utfall ukjent».
+    // UNNTAK (review H1): sikkerhetsbryterne (kill switch, `CLASS_D_EXEMPT_ACTIONS`) og selvgjenopprettings-handlingene (`isSelfRecoveryAction`) MÅ virke også fra en avbrutt kontekst - de er
+    // nettopp det eieren trenger når noe har gått galt, og de kan aldri være «en forlatt mutasjon». Klasse D-varslingen (`notifyClassD`/`ready()`) kjører i tillegg frakoblet fra kallsignalet.
+    const exemptFromAbortGuard = definition !== undefined && (isClassDExempt(definition) || isSelfRecoveryAction(request.tool_id, request.action));
+    if (!exemptFromAbortGuard && toolCallAbortEnabled() && currentCallSignal()?.aborted === true) {
+      return deny("caller_call_aborted");
+    }
     if (!definition) {
-      return this.deny(request, "unknown_tool");
+      return deny("unknown_tool");
     }
     if (request.jobContract && !jobContractAllows(request.jobContract.allowed_tools, request.tool_id, request.action)) {
-      return this.deny(request, "tool_not_in_job_contract");
+      return deny("tool_not_in_job_contract");
     }
     // Del 3 (JARVIS-005/012): en jobb kan aldri handle som en annen person/tenant enn den signerte kontrakten sier.
     if (
       request.jobContract &&
       (request.jobContract.owner_person_id !== request.identity.person_id || request.jobContract.tenant_id !== request.identity.tenant_id)
     ) {
-      return this.deny(request, "job_identity_mismatch");
+      return deny("job_identity_mismatch");
+    }
+    // WP-N1 (Q-64 pkt 3, K6): utførelseslås for finansverktøyene - TIDLIG (før parametervalidering, policy og transport): en nektet skytur verken bruker en policy-avgjørelse, henter noe eller får tilbakemelding om
+    // parametre, og låsen er uavhengig av hva kallet inneholder. Revisjonsraden bærer kun årsakskoden.
+    if (this.options?.financeExecutionLock !== undefined && isFinancialNamespace(request.tool_id) && this.servedByCloud(request.servingModel, this.options.financeExecutionLock)) {
+      return deny(FINANCE_WITHHELD_REASON);
     }
     const input = definition.input_schema.safeParse(request.parameters);
     if (!input.success) {
-      return this.deny(request, "invalid_parameters");
+      return deny("invalid_parameters");
     }
     // Del 3 (JARVIS-005/035): identitets-/scope-felt i parametrene må samsvare med den autentiserte identiteten (gatewayen avviser avvik).
     const binding = this.options?.credentialBinding;
@@ -708,22 +928,22 @@ export class ToolGateway {
       const expected = field === "tenant_id" ? request.identity.tenant_id : request.identity.person_id;
       // `owner_person_id` er «eier/ansvarlig» i CRM/styring: bare den suverene eieren kan tildele en annen person.
       if (supplied !== expected && !(field === "owner_person_id" && isOwner)) {
-        return this.deny(request, `scope_mismatch:${field}`);
+        return deny(`scope_mismatch:${field}`);
       }
     }
     if (request.jobContract) {
       const space = request.parameters["memory_space"] ?? request.parameters["memory_space_id"];
       if (typeof space === "string" && !request.jobContract.allowed_memory_spaces.includes(space)) {
-        return this.deny(request, "job_memory_space_not_allowed");
+        return deny("job_memory_space_not_allowed");
       }
     }
     // Eier-tilkoblede leverandør-credentials kan bare brukes av den autentiserte eieren i eierens tenant (aldri en annen person/tenant/delegat).
     if (binding && definition.credential_ref !== "" && !binding.internalRefs.has(definition.credential_ref) && !isOwner) {
-      return this.deny(request, "credential_not_bound_to_identity");
+      return deny("credential_not_bound_to_identity");
     }
     // WP-F1 (review F9): eier-eksklusive handlinger (finans-lesinger) også for klasse A.
     if (definition.owner_only === true && binding && !isOwner) {
-      return this.deny(request, "owner_only");
+      return deny("owner_only");
     }
     const decision = await this.policy.authorize({
       identity: request.identity,
@@ -735,15 +955,18 @@ export class ToolGateway {
       },
       ...(request.approval !== undefined ? { approval: request.approval } : {}),
       // JARVIS-051: noncen forbrukes FØRST rett før handlingen, etter alle ortogonale porter.
-      deferNonceConsumption: true
+      deferNonceConsumption: true,
+      // WP-K (JARVIS-054): oppgave-/spor-ID-en følger avgjørelsen, så den kan slås opp sammen med revisjonsraden.
+      ...(Object.keys(corr).length > 0 ? { correlation: corr } : {})
     });
+    policyDecisionId = decision.decision_id;
     if (decision.decision !== "ALLOW") {
-      return this.deny(request, decision.reason);
+      return deny(decision.reason);
     }
     if (definition.parameterAuthorizer) {
       const paramDecision = definition.parameterAuthorizer(request.parameters, request.identity);
       if (!paramDecision.allowed) {
-        return this.deny(request, paramDecision.reason);
+        return deny(paramDecision.reason);
       }
     }
     // Del 3 (JARVIS-013/043): klasse D-pipelinen er en HARD port i produksjon (påslått i api og worker).
@@ -752,17 +975,17 @@ export class ToolGateway {
     // Review F4: UAVHENGIG av `classDPipeline.enforce` - en gateway uten options (testhjelper, host-skript) skal ikke la en svakere økt flytte penger.
     if (definition.step_up_required === true) {
       const stepUp = ownerStepUpDenial(request.identity);
-      if (stepUp !== undefined) return this.deny(request, stepUp);
+      if (stepUp !== undefined) return deny(stepUp);
     }
     if (!this.withinRateLimit(definition, request.identity.tenant_id)) {
-      return this.deny(request, "rate_limited");
+      return deny("rate_limited");
     }
     // K1 (Sovereign graduation, D-164): LIVE, delt sjekk (aldri den rene
     // synkrone `isFrozen()`/`isRevoked()`) - se `OwnerControls` sitt
     // filhode. `owner_controls` selv kan aldri fryse seg selv ute (samme
     // selvgjenopprettings-unntak som `PolicyGateway.authorize()` - se der).
     if (request.tool_id !== "owner_controls" && (await this.controls?.isFrozenDurable(request.tool_id))) {
-      return this.deny(request, "connector_frozen");
+      return deny("connector_frozen");
     }
     // D-166 (arkitekt-review PR #93, funn B1): `owner_controls.*` deler
     // SAMME `credential_ref` (`BUSINESS_INTERNAL_CREDENTIAL_REF`) som
@@ -817,7 +1040,11 @@ export class ToolGateway {
       identity: request.identity,
       ...(request.approval !== undefined ? { approval: request.approval } : {}),
       ...(request.servingModel !== undefined ? { servingModel: request.servingModel } : {}),
-      ...(request.contentOrigin !== undefined ? { contentOrigin: request.contentOrigin } : {})
+      ...(request.contentOrigin !== undefined ? { contentOrigin: request.contentOrigin } : {}),
+      ...(request.restrictedOrigin === true ? { restrictedOrigin: true as const } : {}),
+      ...(request.idempotency_key !== undefined ? { idempotency_key: request.idempotency_key } : {}),
+      // WP-K (JARVIS-054): nøstede kall fra transporten (system-synk via `business.sync_business_events`) bærer samme korrelasjon videre.
+      ...corr
     };
     // WP-F1 (JARVIS-072): credential-kravet kan bestemmes per kall (f.eks. intensjonens provider). Skjer ETTER alle autorisasjonsportene over, og er
     // fail-closed: en resolver som feiler eller ikke kan avgjøre refen gir avslag - aldri en stille fallback til en annen leverandørs credential.
@@ -830,45 +1057,46 @@ export class ToolGateway {
         resolved = null;
       }
       if (typeof resolved !== "string" || resolved === "") {
-        return this.deny(request, "credential_ref_unresolved");
+        return deny("credential_ref_unresolved");
       }
       credentialRef = resolved;
       // Samme eier-binding for den løste refen som for den statiske (aldri svakere).
       if (binding && !binding.internalRefs.has(credentialRef) && !isOwner) {
-        return this.deny(request, "credential_not_bound_to_identity");
+        return deny("credential_not_bound_to_identity");
       }
     }
     // WP-F1 (review F8): frys gjelder også CONNECTOR-id-en (stripe/vipps/fiken/neonomics) utledet av den løste credential-referansen, ikke bare tool-namespacet.
     if (this.controls && request.tool_id !== "owner_controls") {
       for (const connectorId of definition.connector_ids_for?.(credentialRef) ?? []) {
-        if (await this.controls.isFrozenDurable(connectorId)) return this.deny(request, "connector_frozen");
+        if (await this.controls.isFrozenDurable(connectorId)) return deny("connector_frozen");
       }
     }
     if (!isCredentialRevocationSelfRecovery && (await this.controls?.isRevokedDurable(credentialRef))) {
-      return this.deny(request, "credential_revoked");
+      return deny("credential_revoked");
     }
     const credential = await this.secrets.get(credentialRef);
     if (!credential) {
-      return this.deny(request, "credential_unavailable");
+      return deny("credential_unavailable");
     }
 
     // Del 3 (JARVIS-013/043): klasse D-pipelinen er en HARD port - uten hele kjeden er handlingen utilgjengelig (fail-closed).
     if (classDGoverned) {
       const assessment = assessClassDPipeline(definition);
       if (!assessment.complete) {
-        return this.deny(request, `class_d_pipeline_incomplete:${assessment.missing.join(",")}`);
+        return deny(`class_d_pipeline_incomplete:${assessment.missing.join(",")}`);
       }
       if (!request.idempotency_key) {
-        return this.deny(request, "class_d_idempotency_key_required");
+        return deny("class_d_idempotency_key_required");
       }
       let notifierReady = false;
       try {
-        notifierReady = this.classDNotifier ? await this.classDNotifier.ready() : false;
+        // Review H1: frakoblet fra det ytre kallets signal (varslerens egen nøstede `telegram.notify` skal aldri nektes fordi et YTRE kall har fått tidsavbrudd).
+        notifierReady = this.classDNotifier ? await detachFromCallSignal(() => this.classDNotifier!.ready()) : false;
       } catch {
         notifierReady = false;
       }
       if (!notifierReady) {
-        return this.deny(request, this.classDNotifier ? "class_d_notifier_not_ready" : "class_d_notifier_missing");
+        return deny(this.classDNotifier ? "class_d_notifier_not_ready" : "class_d_notifier_missing");
       }
     }
 
@@ -885,6 +1113,40 @@ export class ToolGateway {
     const tenantId = request.identity.tenant_id;
     const ledgerKey = dedupeApplies && request.idempotency_key ? request.idempotency_key : undefined;
 
+    // WP-T1 (JARVIS-102, K3/K4): modus `off` (standard) = ingenting under kjøres - identisk med main (ingen digest, ingen ny kolonne, ingen ekstra spørring).
+    // `observe`/`enforce`: (K4) en handling merket `idempotency: "required"` uten nøkkel, og (K3) forespørselens digest for ledger-raden. Begge FØR preflight og FØR approval-noncen forbrukes.
+    const digestMode: RequestDigestMode = this.options?.requestDigestMode ?? requestDigestMode();
+    let requestDigestValue: string | undefined;
+    if (digestMode !== "off") {
+      // Nødbrytere og selvgjenopprettings-handlinger (`exemptFromAbortGuard`) MÅ virke uten nøkkel, uansett hva en definisjon sier.
+      if (dedupeApplies && definition.idempotency === "required" && !exemptFromAbortGuard && !request.idempotency_key) {
+        if (digestMode === "enforce") return deny(IDEMPOTENCY_KEY_REQUIRED);
+        await this.auditObservation(request, definition, "tool.idempotency_key_missing_observed", IDEMPOTENCY_KEY_REQUIRED, {}, corr, policyDecisionId);
+      }
+      if (ledgerKey !== undefined) {
+        // WP-T1 fiks-1 (B-F4): en nøkkel gatewayen ikke kan lagre (NUL, ensomt surrogat, over grensen) eller eieren ikke kan avgjøre avvises i `enforce` FØR noe leses eller nonce brennes; `observe` loggfører «ville avvist». `off` = main (ingen sjekk).
+        const keyProblem = idempotencyKeyProblem(ledgerKey);
+        if (keyProblem !== null) {
+          if (digestMode === "enforce") return deny(`${IDEMPOTENCY_KEY_INVALID_PREFIX}:${keyProblem}`);
+          await this.auditObservation(request, definition, "tool.idempotency_key_invalid_observed", `${IDEMPOTENCY_KEY_INVALID_PREFIX}:${keyProblem}`, {}, corr, policyDecisionId);
+        }
+        const outcome = digestForRequest({
+          tool_id: request.tool_id, action: request.action, parameters: request.parameters, tenant_id: tenantId, person_id: request.identity.person_id,
+          exclude_parameters: definition.digest_exclude_parameters
+        });
+        if (outcome.ok) {
+          requestDigestValue = outcome.digest;
+          // WP-T1 fiks-1 (A-L2): en gjenbrukt nøkkel til en ANNEN forespørsel avvises FØR godkjenningens engangsnonce brennes (som `key_required`/`request_digest_invalid`): en avvist forespørsel som aldri kjørte skal ikke koste en ny godkjenning.
+          // Dette er en ikke-bindende peek; den atomiske avgjørelsen i reserve-transaksjonen under er fortsatt den som gjelder mot samtidige kall.
+          if (digestMode === "enforce") {
+            const early = await this.denyKeyReuseMismatchEarly(request, definition, tenantId, ledgerKey, outcome.digest, corr, policyDecisionId);
+            if (early !== null) return early;
+          }
+        } else if (digestMode === "enforce") return deny(`${REQUEST_DIGEST_INVALID_PREFIX}:${outcome.code}`);
+        else await this.auditObservation(request, definition, "tool.request_digest_invalid_observed", `${REQUEST_DIGEST_INVALID_PREFIX}:${outcome.code}`, {}, corr, policyDecisionId);
+      }
+    }
+
     // v4.0 D-pipeline: for høyrisiko (C/D) med definert preflight leses
     // nå-tilstanden FØR handlingen (deterministisk preflight + recovery-
     // grunnlag) og PÅ NYTT etterpå (readback/before-after-evidens).
@@ -894,9 +1156,29 @@ export class ToolGateway {
     // MÅ validatoren kjøres på fersk tilstand før noe utføres (se re-arm under).
     let validatorSkipped = false;
     const needsEvidence = (definition.capability_class === "C" || definition.capability_class === "D") && definition.preflight_action;
-    if (needsEvidence) {
+    // WP-AUTH2a (JARVIS-014): klasse C-pipelinen (kun for klasse C med adapter og modus observe/enforce; ellers `null` = alt under er som før). Pipelinen ERSTATTER den gamle klasse C-preflight-lesingen for handlingen.
+    // Replay: har ledgeren allerede en rad for nøkkelen (ikke `failed`), hoppes preflight over - tilstanden har flyttet seg ved handlingen selv, og ledger-porten svarer med det lagrede utfallet.
+    const classCRun = this.classCPipeline?.begin(definition, { requestDigest: requestDigestOf(request), isRegistered: (toolId, action) => this.get(toolId, action) !== undefined }) ?? null;
+    // A-L6 (fiks-runde 1): pipelinens lesinger går direkte til transporten (forbi registeret og policyen), så de kan KUN være lese-handlinger: en handling registrert som klasse A i samme verktøy, eller handlingens egen
+    // `preflight_action` (en skjult leseaksjon som `business.inspect_lead`). Alt annet (f.eks. en adapter som ved en feil nevner `merge_pr`) avvises FØR transporten kalles og blir en vanlig, fail-lukket lesefeil.
+    const classCReadAllowed = (action: string): boolean => isClassCReadAllowed(definition, action, (toolId, name) => this.get(toolId, name));
+    const classCRead = (action: string, parameters: Record<string, JsonValue>): Promise<{ external_id?: string; data?: JsonValue }> =>
+      classCReadAllowed(action)
+        ? invokeRead(definition, action, parameters, credential, invocationContext, this.classCPipeline?.readTimeoutMs ?? CLASS_C_READ_TIMEOUT_MS)
+        : Promise.reject(new Error(`class_c_read_not_class_a:${action}`));
+    const classCAudit = (): Record<string, unknown> => (classCRun === null ? {} : { class_c: classCRun.auditBlock() });
+    // A-F1: sann når replay-peeken så en rad som ikke er `failed` og preflight derfor ble hoppet over. Den raden kan bli `failed` hos et samtidig kall og re-armes av OSS ved porten under - da MÅ preflight kjøres før noe utføres.
+    let classCReplaySkipped = false;
+    if (classCRun !== null) {
+      const replay = ledgerKey !== undefined ? await this.peekLedgerStatus(tenantId, ledgerKey).catch(() => null) : null;
+      classCReplaySkipped = replay !== null && replay !== "failed";
+      const pre = await classCRun.preflight(request.parameters, classCRead, { replay: classCReplaySkipped });
+      if (pre.block !== null) return deny(pre.block, classCAudit());
+      beforeState = pre.beforeState;
+    }
+    if (needsEvidence && classCRun === null) {
       try {
-        const pre = await definition.transport.invoke(definition.preflight_action!, request.parameters, credential, invocationContext);
+        const pre = await invokePreflight(definition, request.parameters, credential, invocationContext);
         beforeState = pre.data ?? null;
         // Q-34: preflight-KALLET lyktes (kastet ikke), men for et revidert
         // klasse D-verktøy betyr et null/undefined resultat FAKTISK "mål
@@ -905,7 +1187,7 @@ export class ToolGateway {
         // startet, så avslaget her har PRESIS samme "ingenting å rulle
         // tilbake"-egenskap som en kastet preflight-feil under.
         if (definition.capability_class === "D" && definition.preflight_requires_target && beforeState === null) {
-          return this.deny(request, "preflight_target_not_found");
+          return deny("preflight_target_not_found");
         }
         // Q-34 P1-oppfølging: den FINERE sjekken - ressursen finnes (over),
         // men det PÅSTÅTTE mål-ID-et inni den må også faktisk finnes.
@@ -915,13 +1197,13 @@ export class ToolGateway {
           definition.preflight_target_check &&
           !definition.preflight_target_check(beforeState, request.parameters)
         ) {
-          return this.deny(request, "preflight_target_not_found");
+          return deny("preflight_target_not_found");
         }
         // WP-F1: validering med SPESIFIKK årsak (beløp/valuta/konto/leverandør/tilstand/duplikat/nødbryter). En replay av en nøkkel som allerede har et
         // endelig utfall i ledgeren (gjennomført/uverifisert/under utførelse) valideres IKKE på nytt: tilstanden har da flyttet seg ved handlingen selv, og
         // ledger-porten under svarer med det lagrede utfallet (aldri en ny mutasjon) i stedet for et misvisende «ikke lenger gyldig».
         if (definition.capability_class === "D" && definition.preflight_validator) {
-          if (beforeState === null) return this.deny(request, "preflight_target_not_found");
+          if (beforeState === null) return deny("preflight_target_not_found");
           const replayStatus = ledgerKey !== undefined ? await this.peekLedgerStatus(tenantId, ledgerKey) : null;
           if (replayStatus === null || replayStatus === "failed") {
             let invalid: string | null;
@@ -930,14 +1212,14 @@ export class ToolGateway {
             } catch {
               invalid = "validator_error";
             }
-            if (invalid !== null) return this.deny(request, `preflight_invalid:${sanitizeReasonCode(invalid)}`);
+            if (invalid !== null) return deny(`preflight_invalid:${sanitizeReasonCode(invalid)}`);
           } else {
             validatorSkipped = true;
           }
         }
       } catch (err) {
         if (definition.capability_class === "D") {
-          return this.deny(request, `preflight_failed:${(err as Error).message.slice(0, 60)}`);
+          return deny(`preflight_failed:${clipRedacted((err as Error).message, 60)}`);
         }
       }
     }
@@ -947,33 +1229,75 @@ export class ToolGateway {
     if (decision.commit) {
       const committed = await decision.commit();
       if (!committed.ok) {
-        return this.deny(request, committed.reason);
+        // En nonce som feiler ved forbruk gir en NY (DENY-)avgjørelse i Policy Gateway - revisjonsraden refererer til den, ikke til den foreløpige ALLOW-en.
+        if (decision.commit_decision_id !== undefined) policyDecisionId = decision.commit_decision_id;
+        return deny(committed.reason);
       }
     }
 
     let classDOutcome: { outcome: "executed" | "unverified" | "unknown"; external_id: string | null } | undefined;
 
+    // WP-T1 fiks-1 (B-F2/B-F3): reservasjonens eget tidsstempel (kun med avstemmingen på: se `ledger-reservation.ts`). `undefined` = ingen binding (SQL-en er da akkurat som før).
+    // Holder-objekt (ikke en `let`): tilordningen skjer i transaksjons-closuren, og TypeScript sporer ikke slike tilordninger for en variabel.
+    const reservation: { at: string | undefined } = { at: undefined };
+    const returning = ledgerKey !== undefined && (this.options?.ledgerReservationBinding ?? ledgerReconcileFlagOn()) ? RESERVED_AT_RETURNING : "";
+
     // D-392 (JARVIS-004/022) fase 1 - RESERVER: raden committes FØR leverandørkallet, og ingen DB-forbindelse holdes åpen over nettverket.
     // Står raden igjen som 'reserved' (krasj/SIGKILL/audit-feil midt i kallet) er utfallet UKJENT og en retry utfører ALDRI en ny mutasjon.
     if (ledgerKey !== undefined) {
       const gate = await withTenantTransaction<ToolResult | "rearmed_unvalidated" | null>(this.pool, tenantId, async (client) => {
-        const inserted = await client.query(
-          `INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state)
-           VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING`,
-          [tenantId, ledgerKey, request.tool_id, request.action, JSON.stringify(beforeState)]
-        );
-        if (inserted.rowCount === 1) return null;
-        const prior = await client.query(
-          "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
-          [ledgerKey]
-        );
+        // WP-T1 (K3): digesten skrives KUN når modusen er observe/enforce og en digest kunne beregnes; ellers er INSERT/SELECT akkurat som før (modus `off` = main).
+        const inserted = requestDigestValue === undefined
+          ? await client.query(
+            `INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state)
+           VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING${returning}`,
+            [tenantId, ledgerKey, request.tool_id, request.action, JSON.stringify(beforeState)]
+          )
+          : await client.query(
+            `INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state, request_digest)
+           VALUES ($1, $2, $3, $4, 'reserved', $5, $6) ON CONFLICT DO NOTHING${returning}`,
+            [tenantId, ledgerKey, request.tool_id, request.action, JSON.stringify(beforeState), requestDigestValue]
+          );
+        if (inserted.rowCount === 1) {
+          reservation.at = reservedAtOf(inserted);
+          return null;
+        }
+        const prior = digestMode === "off"
+          ? await client.query(
+            "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+            [ledgerKey]
+          )
+          : await client.query(
+            "SELECT external_id, status, postcondition_reason, tool_id, action, request_digest FROM tool_executions WHERE idempotency_key = $1",
+            [ledgerKey]
+          );
         const row = prior.rows[0] as
-          | { external_id: string | null; status: string; postcondition_reason: string | null }
+          | { external_id: string | null; status: string; postcondition_reason: string | null; tool_id?: string; action?: string; request_digest?: string | null }
           | undefined;
+        // WP-T1 (K3, JARVIS-102): SAMME nøkkel brukt til en ANNEN forespørsel er aldri «det lagrede resultatet». Avgjort HER, i samme transaksjon som konflikten (atomisk mot samtidige kall), FØR noen statusgren.
+        if (digestMode !== "off" && requestDigestValue !== undefined && row?.tool_id !== undefined && row.action !== undefined) {
+          const verdict = judgeKeyReuse({ tool_id: row.tool_id, action: row.action, request_digest: row.request_digest ?? null }, { tool_id: request.tool_id, action: request.action, digest: requestDigestValue });
+          if (verdict !== "match") {
+            const detail = keyReuseDetail(digestMode, ledgerKey, requestDigestValue, { tool_id: row.tool_id, action: row.action, status: row.status, request_digest: row.request_digest ?? null });
+            if (verdict === "mismatch" && digestMode === "enforce") {
+              await writeAudit(client, request.identity, { ...corr,
+                type: "tool.idempotency_key_reuse_mismatch", decision: "DENY", reason: IDEMPOTENCY_KEY_REUSE_MISMATCH,
+                tool_id: request.tool_id, action: request.action, capability_class: definition.capability_class, payload: auditPayload(detail)
+              });
+              return { ok: false, reason: IDEMPOTENCY_KEY_REUSE_MISMATCH } as const;
+            }
+            // observe (mismatch) og begge moduser for en rad uten digest (legacy): kjører som før, men loggføres.
+            await writeAudit(client, request.identity, { ...corr,
+              type: verdict === "mismatch" ? "tool.idempotency_key_reuse_observed" : "tool.idempotency_legacy_row", decision: "ALLOW",
+              reason: verdict === "mismatch" ? IDEMPOTENCY_KEY_REUSE_MISMATCH : "idempotency_legacy_row_unverifiable",
+              tool_id: request.tool_id, action: request.action, capability_class: definition.capability_class, payload: auditPayload({ ...detail, would_reject: verdict === "mismatch" })
+            });
+          }
+        }
         if (row?.status === "succeeded") {
           await writeAudit(client, request.identity, { ...corr,
             type: "tool.deduplicated", tool_id: request.tool_id, action: request.action,
-            payload: { external_id: row.external_id }
+            payload: auditPayload({ external_id: row.external_id })
           });
           return {
             ok: true,
@@ -984,41 +1308,66 @@ export class ToolGateway {
         }
         // Q-34 P2-oppfølging: en retry med SAMME idempotency_key etter `unverified` skal ALDRI utløse en ny mutasjon og ALDRI bli ok:true -
         // den ser NØYAKTIG det samme sanne, ikke-suksessfulle resultatet som den opprinnelige kalleren fikk.
-        if (row?.status === "unverified") {
+        // WP-T1 K5: `needs_resolution` er en `unverified`-rad som utløpssveipet har flagget for eieren: samme svar (den lagrede årsaken), aldri en ny mutasjon. `unknown_outcome` (en `reserved`-rad som er avstemt som ukjent)
+        // faller til «execution_in_flight_or_outcome_unknown» under - også aldri en ny mutasjon.
+        if (row?.status === "unverified" || row?.status === "needs_resolution") {
           await writeAudit(client, request.identity, { ...corr,
             type: "tool.postcondition_unverified", decision: "ALLOW",
             tool_id: request.tool_id, action: request.action, capability_class: definition.capability_class,
-            payload: { external_id: row.external_id, replayed: true, reason: row.postcondition_reason }
+            payload: auditPayload({ external_id: row.external_id, replayed: true, reason: row.postcondition_reason })
           });
           return { ok: false, reason: row.postcondition_reason ?? "postcondition_unverified:replayed" } as const;
         }
         if (row?.status === "failed") {
           // Leverandøren avviste forrige forsøk (ingen bekreftet bivirkning): re-arm raden atomisk; kun én samtidig retry vinner.
-          const rearmed = await client.query(
-            `UPDATE tool_executions SET status = 'reserved', executed_at = now(), before_state = $2, postcondition_reason = NULL
-              WHERE idempotency_key = $1 AND status = 'failed'`,
-            [ledgerKey, JSON.stringify(beforeState)]
-          );
+          // WP-T1 fiks-1 (A-L1): et re-arm er en NY utførelse under samme nøkkel, så raden får den nye forespørselens digest (en legacy-rad uten digest ble ellers aldri bundet, og en HELT annen nyttelast under samme nøkkel ga siden
+          // `deduplicated: true` selv i `enforce`). Kun når en digest er beregnet (modus `off` = SQL som før); databasetriggeren tillater en endring av digesten kun i akkurat denne overgangen.
+          const rearmed = requestDigestValue === undefined
+            ? await client.query(
+              `UPDATE tool_executions SET status = 'reserved', executed_at = now(), before_state = $2, postcondition_reason = NULL
+              WHERE idempotency_key = $1 AND status = 'failed'${returning}`,
+              [ledgerKey, JSON.stringify(beforeState)]
+            )
+            : await client.query(
+              `UPDATE tool_executions SET status = 'reserved', executed_at = now(), before_state = $2, postcondition_reason = NULL, request_digest = $3
+              WHERE idempotency_key = $1 AND status = 'failed'${returning}`,
+              [ledgerKey, JSON.stringify(beforeState), requestDigestValue]
+            );
           // Review F6: validatoren ble hoppet over ved replay-peeken (raden var da `reserved` hos et samtidig kall som siden feilet) - signaliser at den må kjøres nå.
-          if (rearmed.rowCount === 1) return validatorSkipped ? "rearmed_unvalidated" as const : null;
+          // A-F1 (fiks-runde 1): det samme gjelder klasse C-pipelinens preflight (hoppet over ved replay-peeken).
+          if (rearmed.rowCount === 1) {
+            reservation.at = reservedAtOf(rearmed);
+            return validatorSkipped || classCReplaySkipped ? "rearmed_unvalidated" as const : null;
+          }
         }
         await writeAudit(client, request.identity, { ...corr,
           type: "tool.execution_in_flight", decision: "DENY", reason: "execution_in_flight_or_outcome_unknown",
           tool_id: request.tool_id, action: request.action, capability_class: definition.capability_class,
-          payload: { status: row?.status ?? null }
+          payload: auditPayload({ status: row?.status ?? null })
         });
         return { ok: false, reason: "execution_in_flight_or_outcome_unknown" } as const;
       });
-      if (gate === "rearmed_unvalidated") {
+      if (classCRun !== null && classCReplaySkipped && (gate === null || gate === "rearmed_unvalidated")) {
+        // A-F1 (fiks-runde 1, samme mønster som klasse D sin F6): replay-peeken så en rad som ikke var `failed` (preflight hoppet over), men porten slapp oss gjennom (raden ble `failed` hos et samtidig kall og re-armet av OSS,
+        // eller var borte). Da er INGEN preflight kjørt av DENNE kallen: kjør den nå på FERSK tilstand (utenfor transaksjonen) FØR noe utføres. Blokkerer den (enforce), frigis reservasjonen uten leverandørkall
+        // (raden tilbake til `failed`). Aldri en utført mutasjon etter en hoppet-over preflight (det ga tidligere `unverified class_c_no_baseline` MED en endret leverandør).
+        const fresh = await classCRun.preflight(request.parameters, classCRead, { replay: false });
+        if (fresh.block !== null) {
+          await this.releaseLedgerReservation(tenantId, ledgerKey, `rearm_${fresh.block}`);
+          return deny(fresh.block, classCAudit());
+        }
+        beforeState = fresh.beforeState;
+        await this.updateLedgerBeforeState(tenantId, ledgerKey, beforeState);
+      } else if (gate === "rearmed_unvalidated") {
         // WP-F1 (review F6): re-arm av en feilet rad uten at validatoren har kjørt. Kjør den på FERSK tilstand (utenfor transaksjonen) før noe utføres; feiler den,
         // frigis reservasjonen uten leverandørkall (raden tilbake til `failed`, ikke ukjent utfall).
         const revalidated = await this.revalidateAfterRearm(definition, request, credential, invocationContext);
         if (revalidated.reason !== null) {
-          await this.releaseLedgerReservation(tenantId, ledgerKey, `rearm_${revalidated.reason}`);
-          return this.deny(request, revalidated.reason);
+          await this.releaseLedgerReservation(tenantId, ledgerKey, `rearm_${revalidated.reason}`, reservation.at);
+          return deny(revalidated.reason);
         }
         beforeState = revalidated.beforeState;
-        await this.updateLedgerBeforeState(tenantId, ledgerKey, beforeState);
+        await this.updateLedgerBeforeState(tenantId, ledgerKey, beforeState, reservation.at);
       } else if (gate !== null) {
         return gate;
       }
@@ -1030,8 +1379,22 @@ export class ToolGateway {
     if (classDGoverned && ledgerKey !== undefined) {
       const denial = await this.liveControlDenial(request.tool_id, definition, credentialRef, isCredentialRevocationSelfRecovery);
       if (denial !== null) {
-        await this.releaseLedgerReservation(tenantId, ledgerKey, `recheck_${denial}`);
-        return this.deny(request, denial);
+        await this.releaseLedgerReservation(tenantId, ledgerKey, `recheck_${denial}`, reservation.at);
+        return deny(denial);
+      }
+    }
+    // WP-AUTH2a: samme levende kontroll for klasse C med pipeline - pipelinens lesinger tar tid, og eierens pause/frys/tilbakekall skal gjelde helt frem til leverandørkallet (uten nøkkel finnes ingen reservasjon å frigi).
+    if (classCRun !== null) {
+      const denial = await this.liveControlDenial(request.tool_id, definition, credentialRef, isCredentialRevocationSelfRecovery);
+      if (denial !== null) {
+        if (ledgerKey !== undefined) await this.releaseLedgerReservation(tenantId, ledgerKey, `recheck_${denial}`);
+        return deny(denial, classCAudit());
+      }
+      // A-F1 (forsvar i dybden): i `enforce` utføres ALDRI en mutasjon uten en preflight som har lest før-tilstanden. Alle veier hit har en baseline (bestått preflight, eller den ferske etter replay-hopp over); skulle en fremtidig vei mangle den,
+      // avslås kallet her (reservasjonen frigis) i stedet for å utføre en mutasjon som deretter ender som `unverified class_c_no_baseline`.
+      if (classCRun.mode === "enforce" && !classCRun.hasBaseline) {
+        if (ledgerKey !== undefined) await this.releaseLedgerReservation(tenantId, ledgerKey, "class_c_preflight_missing");
+        return deny("class_c_preflight_missing", classCAudit());
       }
     }
 
@@ -1039,18 +1402,27 @@ export class ToolGateway {
     // `execute()`-kall (eksekutiv/komposisjoner) kan ikke tømme poolen og deadlocke.
     let external: { external_id?: string; data?: JsonValue } = {};
     let failure: { message: string; timedOut: boolean } | undefined;
+    // WP-AUTH2a (N-2): KUN mutasjonskallet fra klasse C-pipelinen i `enforce` bærer `classCPipeline` til transporten; med flagget AV, i `observe` (utfallsnøytral) og for alle kall utenfor pipelinen er det SAMME kontekstobjekt som før (atferdslikt main).
+    const mutationContext: ToolInvocationContext = classCRun !== null && classCRun.mode === "enforce" ? { ...invocationContext, classCPipeline: "enforce" } : invocationContext;
     try {
+      // WP-K (D-471, JARVIS-018): tidsavbruddet AVBRYTER nå selve forespørselen (signal til transporten + ambient kontekst) - ikke bare løftet.
       external = await withTimeout(
-        definition.transport.invoke(request.action, request.parameters, credential, invocationContext),
+        (signal) => invokeWithCallSignal(definition.transport, request.action, request.parameters, credential, mutationContext, signal),
         definition.timeout_ms
       );
     } catch (err) {
-      const message = (err as Error).message;
+      const raw = (err as Error).message;
       // WP-F1: «utfall ukjent» = gateway-tidsavbrudd ELLER en transport som selv vet at leverandørkallet kan ha gått gjennom (`outcome_unknown:...`).
+      // Review M1: OG en uavklart transportfeil på en ikke-idempotent klasse C/D-mutasjon (feilformen avgjøres av `isIndeterminateTransportError`; DNS/tilkobling nektet/TLS beviser at ingenting ble sendt og forblir `failed`).
+      const transportUnknown = !isOutcomeUnknownMessage(raw) && mayDuplicateOnRetry(definition) && isIndeterminateTransportError(err);
+      const message = transportUnknown ? `${OUTCOME_UNKNOWN_PREFIX}:transport_${transportErrorKind(err)}` : raw;
       failure = { message, timedOut: isOutcomeUnknownMessage(message) };
-      this.setHealth(request.tool_id,
-        /401|403|auth/.test(message) ? "auth_failed" : /429|rate/.test(message) ? "rate_limited" : "unavailable",
-        message.slice(0, 60));
+      // WP-G1c (JARVIS-112 g4): et typet policy-avslag (`PolicyDeniedError`) er Jarvis' egen beslutning, ikke en leverandørfeil: connector-helsen røres ikke. ALT annet er klassifisert som før.
+      if (!isPolicyDenied(err)) {
+        this.setHealth(request.tool_id,
+          /401|403|auth/.test(raw) ? "auth_failed" : /429|rate/.test(raw) ? "rate_limited" : "unavailable",
+          clipRedacted(raw, 60)); // (review B, M1: rå leverandørfeil kuttet FØR skann lå igjen i `health[tool].detail`, som vises av /infra/status og executive-status)
+      }
     }
 
     let afterState: JsonValue | null = null;
@@ -1058,10 +1430,10 @@ export class ToolGateway {
     if (!failure) {
       let readbackFailed = false;
       let readbackAbsent = false;
-      if (needsEvidence) {
+      if (needsEvidence && classCRun === null) {
         try {
           const post = await withTimeout(
-            definition.transport.invoke(definition.preflight_action!, request.parameters, credential, invocationContext),
+            (signal) => invokeWithCallSignal(definition.transport, definition.preflight_action!, request.parameters, credential, invocationContext, signal),
             definition.timeout_ms
           );
           afterState = post.data ?? null;
@@ -1096,6 +1468,12 @@ export class ToolGateway {
           if (postconditionReason === null && !predicateHeld) postconditionReason = "postcondition_mismatch";
         }
       }
+      // WP-AUTH2a: klasse C-etterkontroll (readback, diff mot forventet diff, rollback-plan). `observe` endrer aldri utfallet; `enforce` gjør en ubekreftet handling `unverified` (aldri suksess).
+      if (classCRun !== null) {
+        const verified = await classCRun.verify(request.parameters, { external_id: external.external_id ?? null, data: external.data ?? null }, classCRead);
+        afterState = verified.afterState;
+        if (verified.postconditionReason !== null) postconditionReason = verified.postconditionReason;
+      }
     }
     const postconditionVerified = !failure && postconditionReason === null;
     // Et tidsavbrudd betyr at bivirkningen KAN ha skjedd: aldri retry-bar (unverified), i motsetning til en kastet leverandørfeil.
@@ -1103,67 +1481,99 @@ export class ToolGateway {
       ? (failure.timedOut ? "unverified" : "failed")
       : postconditionVerified ? "succeeded" : "unverified";
     const finalReason = failure
-      ? (failure.timedOut ? "postcondition_unverified:tool_timeout_outcome_unknown" : `tool_failed:${failure.message.slice(0, 80)}`)
+      ? (failure.timedOut ? "postcondition_unverified:tool_timeout_outcome_unknown" : `tool_failed:${clipRedacted(failure.message, 80)}`)
       : postconditionReason;
 
     // Fase 3 - FERDIGSTILL ledger + audit i én kort transaksjon (to forsøk; feiler begge står raden som 'reserved' = fail-closed).
-    const finalize = (): Promise<void> =>
-      withTenantTransaction<void>(this.pool, tenantId, async (client) => {
+    // WP-T1 fiks-1 (B-F2/B-F3): returnerer `true` når reservasjonen er TAPT (UPDATE traff 0 rader: raden er flyttet av avstemmingen, avgjort av eieren eller re-armert til en ny reservasjon). Kallet gir da en ærlig status og et revisjonsspor
+    // med leverandørens referanse i stedet for et stille `ok: true` uten ledger-rad (se `ledger-reservation.ts`). Med bindingen på er UPDATE-en i tillegg låst til kallets egen reservasjon (`executed_at`).
+    const finalize = (): Promise<boolean> =>
+      withTenantTransaction<boolean>(this.pool, tenantId, async (client) => {
+        let lost = false;
+        let storedStatus: string | null = null;
         if (ledgerKey !== undefined) {
-          await client.query(
+          const bound = reservation.at !== undefined;
+          const updated = await client.query(
             `UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now()
-              WHERE idempotency_key = $1 AND status = 'reserved'`,
-            [ledgerKey, finalStatus, external.external_id ?? null, JSON.stringify(afterState), finalReason]
+              WHERE idempotency_key = $1 AND status = 'reserved'${bound ? reservedAtGuard(6) : ""}`,
+            bound
+              ? [ledgerKey, finalStatus, external.external_id ?? null, JSON.stringify(afterState), finalReason, reservation.at]
+              : [ledgerKey, finalStatus, external.external_id ?? null, JSON.stringify(afterState), finalReason]
           );
+          if (updated.rowCount === 0) {
+            const stored = (await client.query("SELECT status, external_id FROM tool_executions WHERE idempotency_key = $1", [ledgerKey])).rows[0] as { status: string; external_id: string | null } | undefined;
+            storedStatus = stored?.status ?? null;
+            // Uten binding (avstemmingen AV) kan ingen annen enn kallet selv flytte en `reserved`-rad (ingen sveip, ingen avgjørelsesrute): 0 rader betyr da at FØRSTE forsøk av denne ferdigstillingen allerede ble forpliktet (svaret på COMMIT
+            // nådde oss aldri) og raden har vårt utfall. Det er ikke et tap, og atferden er akkurat main sin (ok-resultat; kun en ny revisjonsrad). Med bindingen på er sjekken streng: en identisk rad kan også være en annen reservasjons utfall.
+            const ownEarlierCommit = !bound && stored !== undefined && stored.status === finalStatus && (stored.external_id ?? null) === (external.external_id ?? null);
+            if (!ownEarlierCommit) {
+              lost = true;
+              await writeAudit(client, request.identity, { ...corr,
+                type: "tool.ledger_finalize_lost", decision: "ALLOW", reason: LEDGER_FINALIZE_LOST,
+                tool_id: request.tool_id, action: request.action, capability_class: definition.capability_class,
+                payload: auditPayload({
+                  key_fp: shortFingerprint(ledgerKey), external_id: external.external_id ?? null, final_status: finalStatus, stored_status: storedStatus, outcome_unknown: failure?.timedOut ?? false, reservation_bound: bound
+                })
+              });
+            }
+          }
         }
         if (failure) {
           // Kontrollert feil: revoked credential/timeout/providerfeil åpner ingenting.
           await writeAudit(client, request.identity, { ...corr,
-            type: "tool.failed", decision: "DENY", reason: failure.message.slice(0, 120),
+            type: "tool.failed", decision: "DENY", reason: clipRedacted(failure.message, 120),
             tool_id: request.tool_id, action: request.action,
             capability_class: definition.capability_class,
-            payload: { credential_ref: credentialRef, outcome_unknown: failure.timedOut }
+            payload: auditPayload({ credential_ref: credentialRef, outcome_unknown: failure.timedOut, ...classCAudit() })
           });
-          return;
+          return lost;
         }
         await writeAudit(client, request.identity, { ...corr,
-          // Egen audit-type når verifiseringen feiler - ALDRI «tool.executed» for en ubekreftet handling.
-          type: postconditionVerified ? "tool.executed" : "tool.postcondition_unverified", decision: "ALLOW",
+          // Egen audit-type når verifiseringen feiler - ALDRI «tool.executed» for en ubekreftet handling (heller ikke når ledger-raden ikke lot seg ferdigstille).
+          type: postconditionVerified && !lost ? "tool.executed" : "tool.postcondition_unverified", decision: "ALLOW",
           tool_id: request.tool_id, action: request.action,
           capability_class: definition.capability_class,
-          payload: {
+          payload: auditPayload({
             credential_ref: credentialRef, // referanse - aldri verdien
             external_id: external.external_id ?? null,
             scopes: definition.scopes,
             rollback: definition.rollback_procedure,
-            ...(needsEvidence ? { before_state: beforeState, after_state: afterState, recovery: { snapshot: beforeState, procedure: definition.rollback_procedure } } : {})
-          }
+            ...(needsEvidence ? { before_state: beforeState, after_state: afterState, recovery: { snapshot: beforeState, procedure: definition.rollback_procedure } } : {}),
+            ...classCAudit()
+          })
         });
+        return lost;
       });
     let finalized = false;
+    let finalizeLost = false;
     let finalizeError = "";
     for (let attempt = 0; attempt < 2 && !finalized; attempt += 1) {
       try {
-        await finalize();
+        finalizeLost = await finalize();
         finalized = true;
       } catch (err) {
-        finalizeError = (err as Error).message.slice(0, 80);
+        finalizeError = clipRedacted((err as Error).message, 80);
       }
     }
-    if (!finalized) {
-      console.error(JSON.stringify({ msg: "tool_ledger_finalize_failed", tool_id: request.tool_id, action: request.action, error: finalizeError }));
-      this.setHealth(request.tool_id, "degraded", "ledger_finalize_failed");
+    if (!finalized || finalizeLost) {
+      if (!finalized) {
+        console.error(JSON.stringify({ msg: "tool_ledger_finalize_failed", tool_id: request.tool_id, action: request.action, error: finalizeError }));
+        this.setHealth(request.tool_id, "degraded", "ledger_finalize_failed");
+      } else {
+        console.error(JSON.stringify({ msg: "tool_ledger_finalize_lost", tool_id: request.tool_id, action: request.action }));
+        this.setHealth(request.tool_id, "degraded", LEDGER_FINALIZE_LOST);
+      }
       if (!failure) classDOutcome = { outcome: "unverified", external_id: external.external_id ?? null };
       else if (failure.timedOut) classDOutcome = { outcome: "unknown", external_id: null };
       const unfinalized: ToolResult = failure
-        ? { ok: false, reason: `tool_failed:${failure.message.slice(0, 80)}` }
+        ? { ok: false, reason: `tool_failed:${clipRedacted(failure.message, 80)}` }
         : { ok: false, reason: "postcondition_unverified:ledger_finalize_failed" };
-      if (classDGoverned && classDOutcome) return this.notifyClassD(request, definition, classDOutcome, unfinalized, beforeState);
+      if (classDGoverned && classDOutcome) return this.notifyClassD(request, definition, classDOutcome, unfinalized, beforeState, { ...corr, ...(policyDecisionId !== undefined ? { policy_decision_id: policyDecisionId } : {}) });
       return unfinalized;
     }
     let result: ToolResult;
     if (failure) {
-      result = { ok: false, reason: `tool_failed:${failure.message.slice(0, 80)}` };
+      result = { ok: false, reason: `tool_failed:${clipRedacted(failure.message, 80)}` };
       // WP-F1: et UKJENT utfall (tidsavbrudd/`outcome_unknown`) er ikke «ingenting skjedde» - eieren varsles umiddelbart out-of-band (aldri stille).
       if (failure.timedOut) classDOutcome = { outcome: "unknown", external_id: null };
     } else {
@@ -1184,9 +1594,54 @@ export class ToolGateway {
       }
     }
     if (classDGoverned && classDOutcome) {
-      return this.notifyClassD(request, definition, classDOutcome, result, beforeState);
+      return this.notifyClassD(request, definition, classDOutcome, result, beforeState, { ...corr, ...(policyDecisionId !== undefined ? { policy_decision_id: policyDecisionId } : {}) });
     }
     return result;
+  }
+
+  /**
+   * WP-T1 (modus `observe`): en OBSERVASJON - kallet kjører som før, men det som ville blitt avvist i `enforce` står i revisjonssporet (`decision: ALLOW`, `reason` = koden enforce ville gitt). Best-effort: en feil her
+   * bryter aldri kallet (en observasjon er ikke en port). Aldri parametre eller nøkkel i klartekst.
+   */
+  private async auditObservation(
+    request: { identity: IdentityContext; tool_id: string; action: string; idempotency_key?: string },
+    definition: ToolDefinition, type: string, reason: string, extra: Record<string, unknown>, corr: AuditCorrelation, policyDecisionId: string | undefined
+  ): Promise<void> {
+    try {
+      await withTenantTransaction(this.pool, request.identity.tenant_id, (client) =>
+        writeAudit(client, request.identity, {
+          ...(corr.task_id !== undefined ? { task_id: corr.task_id } : {}), ...(corr.trace_id !== undefined ? { trace_id: corr.trace_id } : {}),
+          type, decision: "ALLOW", reason, tool_id: request.tool_id, action: request.action, capability_class: definition.capability_class,
+          payload: { mode: "observe", would_deny: true, ...extra, ...(request.idempotency_key !== undefined ? { key_fp: shortFingerprint(request.idempotency_key) } : {}), ...(policyDecisionId !== undefined ? { policy_decision_id: policyDecisionId } : {}) }
+        })
+      );
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "tool_observation_audit_failed", type, error: clipRedacted(err instanceof Error ? err.message : String(err), 80) }));
+    }
+  }
+
+  /**
+   * WP-T1 fiks-1 (A-L2, kun `enforce`): finnes det allerede en ledger-rad for nøkkelen som tilhører en ANNEN forespørsel (annen digest, eller en legacy-rad med annet verktøy/handling), avvises kallet HER - før preflight og før godkjenningens
+   * engangsnonce brennes. Ellers brant en avvist `idempotency_key_reuse_mismatch` godkjenningen for en forespørsel som aldri kjørte. Ikke-bindende (en samtidig skriver kan ennå komme etter denne lesingen): den atomiske avgjørelsen i
+   * reserve-transaksjonen er fortsatt autoritativ, og skriver samme revisjonsrad. `null` = ingen avvisning, fortsett.
+   */
+  private async denyKeyReuseMismatchEarly(
+    request: { identity: IdentityContext; tool_id: string; action: string }, definition: ToolDefinition, tenantId: string, ledgerKey: string, digest: string,
+    corr: AuditCorrelation, policyDecisionId: string | undefined
+  ): Promise<ToolResult | null> {
+    return withTenantTransaction<ToolResult | null>(this.pool, tenantId, async (client) => {
+      const prior = await client.query("SELECT tool_id, action, status, request_digest FROM tool_executions WHERE idempotency_key = $1", [ledgerKey]);
+      const row = prior.rows[0] as { tool_id: string; action: string; status: string; request_digest: string | null } | undefined;
+      if (row === undefined) return null;
+      if (judgeKeyReuse({ tool_id: row.tool_id, action: row.action, request_digest: row.request_digest }, { tool_id: request.tool_id, action: request.action, digest }) !== "mismatch") return null;
+      const detail = keyReuseDetail("enforce", ledgerKey, digest, row);
+      await writeAudit(client, request.identity, { ...corr,
+        type: "tool.idempotency_key_reuse_mismatch", decision: "DENY", reason: IDEMPOTENCY_KEY_REUSE_MISMATCH,
+        tool_id: request.tool_id, action: request.action, capability_class: definition.capability_class,
+        payload: policyDecisionId === undefined ? detail : { ...detail, policy_decision_id: policyDecisionId }
+      });
+      return { ok: false, reason: IDEMPOTENCY_KEY_REUSE_MISMATCH };
+    });
   }
 
   /** WP-F1: status på ledger-raden for en nøkkel (`null` = ingen rad). Kort, selvstendig transaksjon - brukes av replay-vakten rundt preflight-validatoren. */
@@ -1205,7 +1660,7 @@ export class ToolGateway {
     definition: ToolDefinition, request: { parameters: Record<string, JsonValue> }, credential: string, invocationContext: ToolInvocationContext
   ): Promise<{ reason: string | null; beforeState: JsonValue | null }> {
     try {
-      const pre = await definition.transport.invoke(definition.preflight_action!, request.parameters, credential, invocationContext);
+      const pre = await invokePreflight(definition, request.parameters, credential, invocationContext);
       const state = pre.data ?? null;
       if (state === null) return { reason: "preflight_target_not_found", beforeState: null };
       if (definition.preflight_target_check && !definition.preflight_target_check(state, request.parameters)) return { reason: "preflight_target_not_found", beforeState: null };
@@ -1217,29 +1672,32 @@ export class ToolGateway {
       }
       return invalid === null ? { reason: null, beforeState: state } : { reason: `preflight_invalid:${sanitizeReasonCode(invalid)}`, beforeState: null };
     } catch (err) {
-      return { reason: `preflight_failed:${(err as Error).message.slice(0, 60)}`, beforeState: null };
+      return { reason: `preflight_failed:${clipRedacted((err as Error).message, 60)}`, beforeState: null };
     }
   }
 
   /** WP-F1 (review F6/F8): frigir en ledger-reservasjon FØR noe leverandørkall er gjort (`reserved -> failed`, retry med samme nøkkel tillatt). Best-effort: feiler skrivingen står raden som `reserved` (fail-closed). */
-  private async releaseLedgerReservation(tenantId: string, ledgerKey: string, reason: string): Promise<void> {
+  private async releaseLedgerReservation(tenantId: string, ledgerKey: string, reason: string, reservedAt?: string): Promise<void> {
     try {
       await withTenantTransaction<void>(this.pool, tenantId, async (client) => {
         await client.query(
-          `UPDATE tool_executions SET status = 'failed', postcondition_reason = $2, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'`,
-          [ledgerKey, reason.slice(0, 200)]
+          `UPDATE tool_executions SET status = 'failed', postcondition_reason = $2, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'${reservedAt !== undefined ? reservedAtGuard(3) : ""}`,
+          reservedAt !== undefined ? [ledgerKey, clipRedacted(reason, 200), reservedAt] : [ledgerKey, clipRedacted(reason, 200)]
         );
       });
     } catch (err) {
-      console.error(JSON.stringify({ msg: "tool_ledger_release_failed", error: err instanceof Error ? err.message.slice(0, 80) : String(err).slice(0, 80) }));
+      console.error(JSON.stringify({ msg: "tool_ledger_release_failed", error: clipRedacted(err instanceof Error ? err.message : String(err), 80) }));
     }
   }
 
   /** WP-F1 (review F6): oppdaterer før-tilstanden på en re-armet rad med den ferske lesingen (bevismateriale; best-effort). */
-  private async updateLedgerBeforeState(tenantId: string, ledgerKey: string, beforeState: JsonValue | null): Promise<void> {
+  private async updateLedgerBeforeState(tenantId: string, ledgerKey: string, beforeState: JsonValue | null, reservedAt?: string): Promise<void> {
     try {
       await withTenantTransaction<void>(this.pool, tenantId, async (client) => {
-        await client.query(`UPDATE tool_executions SET before_state = $2 WHERE idempotency_key = $1 AND status = 'reserved'`, [ledgerKey, JSON.stringify(beforeState)]);
+        await client.query(
+          `UPDATE tool_executions SET before_state = $2 WHERE idempotency_key = $1 AND status = 'reserved'${reservedAt !== undefined ? reservedAtGuard(3) : ""}`,
+          reservedAt !== undefined ? [ledgerKey, JSON.stringify(beforeState), reservedAt] : [ledgerKey, JSON.stringify(beforeState)]
+        );
       });
     } catch {
       /* bevismateriale - aldri en grunn til å stoppe en validert handling */
@@ -1270,13 +1728,15 @@ export class ToolGateway {
    * WP-F1: også ved UKJENT utfall (`unknown`), og med et redigert sammendrag (`notification_summary`) av hva handlingen gjaldt.
    */
   private async notifyClassD(
-    request: { identity: IdentityContext; tool_id: string; action: string; idempotency_key?: string; parameters?: Record<string, JsonValue> },
+    request: { identity: IdentityContext; tool_id: string; action: string; idempotency_key?: string; parameters?: Record<string, JsonValue>; onClassDNotification?: (status: { notified: boolean; error: string | null }) => void },
     definition: ToolDefinition,
     outcome: { outcome: "executed" | "unverified" | "unknown"; external_id: string | null },
     result: ToolResult,
-    summaryState: JsonValue | null = null
+    summaryState: JsonValue | null = null,
+    audit: AuditCorrelation = {}
   ): Promise<ToolResult> {
     let notified = false;
+    let notifyError: string | null = null;
     let summary: string | null = null;
     try {
       summary = definition.notification_summary?.(summaryState, request.parameters ?? {}) ?? null;
@@ -1284,23 +1744,30 @@ export class ToolGateway {
       summary = null; // et sammendrag er pynt - aldri en grunn til å miste selve varselet
     }
     try {
-      await this.classDNotifier!.notify({
+      // Review H1: out-of-band-varslingen er hele poenget med klasse D-kjeden («aldri stille»), og den er ALLTID mest nødvendig når utfallet er ukjent - nettopp da kan det YTRE kallet ha fått tidsavbrudd.
+      // Varsleren er selv en nøstet `execute(telegram.notify)`, så den kjører frakoblet fra kallsignalet (egen frist per leverandørkall gjelder fortsatt).
+      await detachFromCallSignal(() => this.classDNotifier!.notify({
         tenant_id: request.identity.tenant_id, person_id: request.identity.person_id,
         tool_id: request.tool_id, action: request.action, outcome: outcome.outcome,
         external_id: outcome.external_id, idempotency_key: request.idempotency_key ?? "",
         recovery: definition.rollback_procedure, at: new Date().toISOString(),
         ...(summary !== null && summary.length > 0 ? { summary: summary.slice(0, 300) } : {})
-      });
+      }));
       notified = true;
     } catch (err) {
+      // Kun en FAST kode (aldri feilteksten: den kan sitere URL-er/tokens fra varsel-leverandøren).
+      notifyError = isIndeterminateTransportError(err) ? `notification_failed:${transportErrorKind(err)}` : "notification_failed";
       await withTenantTransaction(this.pool, request.identity.tenant_id, (client) =>
         writeAudit(client, request.identity, {
-          type: "tool.class_d_notification_failed", decision: "ALLOW", reason: (err as Error).message.slice(0, 120),
-          tool_id: request.tool_id, action: request.action, capability_class: "D", payload: { external_id: outcome.external_id }
+          ...(audit.task_id !== undefined ? { task_id: audit.task_id } : {}), ...(audit.trace_id !== undefined ? { trace_id: audit.trace_id } : {}),
+          type: "tool.class_d_notification_failed", decision: "ALLOW", reason: clipRedacted((err as Error).message, 120),
+          tool_id: request.tool_id, action: request.action, capability_class: "D",
+          payload: { external_id: outcome.external_id, ...(audit.policy_decision_id !== undefined ? { policy_decision_id: audit.policy_decision_id } : {}) }
         })
       ).catch(() => undefined);
-      this.setHealth("class_d_notifier", "degraded", (err as Error).message.slice(0, 60));
+      this.setHealth("class_d_notifier", "degraded", clipRedacted((err as Error).message, 60));
     }
+    try { request.onClassDNotification?.({ notified, error: notifyError }); } catch { /* en observatør kan aldri bryte kjeden */ }
     return result.ok ? { ...result, notified } : result;
   }
 
@@ -1311,13 +1778,13 @@ export class ToolGateway {
   async reconcile(tenantId: string, limit = 50): Promise<Array<{
     idempotency_key: string; tool_id: string; action: string; external_id: string | null;
     reason: string | null; before_state: JsonValue | null; recovery: string;
-    /** WP-F1: `unverified` (utført men ikke bekreftet / utfall ukjent) eller `reserved` (krasj midt i kallet, eldre enn 5 min). */
+    /** WP-F1: `unverified` (utført men ikke bekreftet / utfall ukjent) eller `reserved` (krasj midt i kallet, eldre enn 5 min). WP-T1 K5: også `unknown_outcome`/`needs_resolution` (avstemt av utløpssveipet; venter på eierens avgjørelse). */
     status: string; executed_at: string; after_state: JsonValue | null;
   }>> {
     const rows = await withTenantTransaction(this.pool, tenantId, async (client) =>
       (await client.query(
         `SELECT idempotency_key, tool_id, action, external_id, postcondition_reason, before_state, after_state, status, executed_at
-           FROM tool_executions WHERE status = 'unverified' OR (status = 'reserved' AND executed_at < now() - interval '5 minutes') ORDER BY executed_at DESC LIMIT $1`, [Math.min(Math.max(limit, 1), 200)]
+           FROM tool_executions WHERE status IN ('unverified', 'unknown_outcome', 'needs_resolution') OR (status = 'reserved' AND executed_at < now() - interval '5 minutes') ORDER BY executed_at DESC LIMIT $1`, [Math.min(Math.max(limit, 1), 200)]
       )).rows as Array<{
         idempotency_key: string; tool_id: string; action: string; external_id: string | null; postcondition_reason: string | null;
         before_state: JsonValue | null; after_state: JsonValue | null; status: string; executed_at: Date
@@ -1332,6 +1799,22 @@ export class ToolGateway {
   }
 
   /**
+   * WP-N1: betjenes kallet av en SKYMODELL (eller en ukjent modell)? `false` uten modell (eierens ruter, `/control`, eier-godkjente bekreftelser) og for en lokal modell; `true` for sky og alt ukjent (fail-closed):
+   * en `servingModel` uten gyldig leverandørnavn, et gateway-oppsett uten `servedLocally`, et kast eller en ikke-`true` verdi. Samme regel som `ExecutiveService.isCloudServed` (H1/H2).
+   */
+  private servedByCloud(model: { provider: string; model: string } | undefined, lock: FinanceExecutionLock): boolean {
+    if (model === undefined) return false;
+    if (typeof model !== "object" || model === null || typeof model.provider !== "string" || model.provider.trim() === "") return true;
+    const local = lock.servedLocally;
+    if (typeof local !== "function") return true;
+    try {
+      return local(model) !== true;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
    * D-219: hvis selve audit-skrivingen her feiler (DB-blipp/RLS-/kontekst-
    * problem), skal ALDRI-avslaget likevel returneres til kalleren som normalt
    * (fail-safe - en policy-avslag skal aldri henge fast på en audit-skrivefeil)
@@ -1343,12 +1826,19 @@ export class ToolGateway {
    */
   private async deny(
     request: { identity: IdentityContext; tool_id: string; action: string },
-    reason: string
+    reason: string,
+    audit: AuditCorrelation = {},
+    // WP-AUTH2a: bevis som følger et avslag fra klasse C-pipelinen (`class_c`); utelatt = nøyaktig som før.
+    extra?: Record<string, unknown>
   ): Promise<ToolResult> {
+    const payload = { ...(audit.policy_decision_id !== undefined ? { policy_decision_id: audit.policy_decision_id } : {}), ...(extra ?? {}) };
     await withTenantTransaction(this.pool, request.identity.tenant_id, (client) =>
       writeAudit(client, request.identity, {
+        // WP-K (JARVIS-054): også avslag bærer oppgave-/spor-ID og (etter policy) ID-en til avgjørelsen som gikk forut.
+        ...(audit.task_id !== undefined ? { task_id: audit.task_id } : {}), ...(audit.trace_id !== undefined ? { trace_id: audit.trace_id } : {}),
         type: "tool.denied", decision: "DENY", reason,
-        tool_id: request.tool_id, action: request.action
+        tool_id: request.tool_id, action: request.action,
+        ...(Object.keys(payload).length > 0 ? { payload } : {})
       })
     ).catch((err) => {
       console.error(JSON.stringify({
@@ -1356,7 +1846,7 @@ export class ToolGateway {
         tool_id: request.tool_id,
         action: request.action,
         reason,
-        error: err instanceof Error ? err.message : String(err)
+        error: redactForLog(err instanceof Error ? err.message : String(err), 300)
       }));
     });
     return { ok: false, reason };
@@ -1375,14 +1865,51 @@ export class ToolGateway {
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+/**
+ * WP-K (D-471, JARVIS-018): fristen for ett leverandørkall. `run` får et `AbortSignal` som avbrytes når fristen går ut - ETTER at løftet er avvist med `tool_timeout`
+ * (rekkefølgen er bevisst: tidsavbruddet vinner alltid kappløpet, så utfallet klassifiseres som «ukjent» og aldri som en vanlig leverandørfeil som kan prøves på nytt, selv om den
+ * avbrutte forespørselen avviser nesten samtidig). En vellykket retur avbryter ikke noe.
+ */
+async function withTimeout<T>(run: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const controller = new AbortController();
   let timer: NodeJS.Timeout;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("tool_timeout")), ms);
+    timer = setTimeout(() => {
+      const err = new Error("tool_timeout");
+      reject(err);
+      // Review M2: med `JARVIS_TOOL_CALL_ABORT=off` avvises løftet som før WP-K, men forespørselen avbrytes ikke.
+      if (toolCallAbortEnabled()) controller.abort(err);
+    }, ms);
   });
   try {
-    return await Promise.race([promise, timeout]);
+    return await Promise.race([run(controller.signal), timeout]);
   } finally {
     clearTimeout(timer!);
   }
+}
+
+/**
+ * WP-FIN2 (D-486, K3): preflight (og re-arm-lesingen) leser tilstanden FØR noe reserveres eller utføres og hadde INGEN frist - en hengende lesing holdt kallet for alltid. Nå samme `timeout_ms` og
+ * kallsignal som selve utførelsen. Tidsavbrudd gir det EKSISTERENDE utfallet av en kastet preflight (klasse D: avslag `preflight_failed:tool_timeout` før noe reserveres; klasse C: som en kastet preflight;
+ * re-arm: avslag og frigitt reservasjon) - aldri en ny utfallstype. `JARVIS_TOOL_CALL_ABORT=off` = som før (ingen frist, intet signal).
+ */
+function invokePreflight(
+  definition: ToolDefinition, parameters: Record<string, JsonValue>, credential: string, invocationContext: ToolInvocationContext
+): Promise<{ external_id?: string; data?: JsonValue }> {
+  const action = definition.preflight_action!;
+  if (!toolCallAbortEnabled()) return definition.transport.invoke(action, parameters, credential, invocationContext);
+  return withTimeout((signal) => invokeWithCallSignal(definition.transport, action, parameters, credential, invocationContext, signal), definition.timeout_ms);
+}
+
+/**
+ * WP-AUTH2a: en LESING for klasse C-pipelinen - samme transport, credential og kontekst som mutasjonen (en eksisterende lese-handling i samme connector), med frist og kallsignal. Fristen gjelder ALLTID (også med
+ * `JARVIS_TOOL_CALL_ABORT=off`, der kun selve avbruddet av forespørselen er av): en hengende lesing skal aldri holde en mutasjon for alltid. Kaster ved feil/tidsavbrudd (`tool_timeout`); pipelinen gjør det til fail-lukket utfall.
+ */
+function invokeRead(
+  definition: ToolDefinition, action: string, parameters: Record<string, JsonValue>, credential: string, invocationContext: ToolInvocationContext, capMs: number
+): Promise<{ external_id?: string; data?: JsonValue }> {
+  return withTimeout(
+    (signal) => invokeWithCallSignal(definition.transport, action, parameters, credential, invocationContext, signal),
+    Math.min(definition.timeout_ms, capMs)
+  );
 }

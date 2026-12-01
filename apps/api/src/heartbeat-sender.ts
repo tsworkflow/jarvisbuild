@@ -1,6 +1,6 @@
 // .ts-utvidelser kreves: filene kjøres direkte med Nodes type-stripping (ingen build-steg)
 import { envInt } from "@jarvis/contracts";
-import { guardedFetch } from "@jarvis/tool-gateway";
+import { UnsafeVendorUrlError, assertSafeVendorUrl, guardedFetch } from "@jarvis/tool-gateway";
 
 /**
  * WP-C2 (OPS-RUNTIME): ekstern oppetids-heartbeat («dead man's switch») for API-et. AV som standard: uten `JARVIS_UPTIME_HEARTBEAT_URL` sendes ingenting.
@@ -20,7 +20,7 @@ export class HeartbeatConfigError extends Error {
   }
 }
 
-// guardedFetch (assertSafeVendorUrl) godtar ikke IPv6-literaler i vertsdelen - holdes utenfor her så validering og utsending er enige.
+// http:// er KUN tillatt mot disse (test/lokal proxy). Settet er bevisst smalt: `0.0.0.0`, `127.0.0.2`, `[::1]` og `localhost.` hører ikke hjemme her (pinnet av test, fiks-runde 1 S13).
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 // eslint-disable-next-line no-control-regex
 const UNSAFE = /[\u0000- \u007f\\]/;
@@ -28,20 +28,52 @@ const MAX_URL_LENGTH = 2048;
 const FIRST_TICK_DELAY_MS = 15_000;
 const LOG_EVERY_N = 10;
 
-/** https:// (http:// kun mot loopback, for test/lokal proxy); ingen brukerinfo/fragment/mellomrom. Feilmeldingen siterer ALDRI URL-en (nøkkelen står i den). */
-export function validateHeartbeatUrl(raw: string): URL {
-  if (raw.length === 0 || raw.length > MAX_URL_LENGTH || UNSAFE.test(raw)) throw new HeartbeatConfigError("JARVIS_UPTIME_HEARTBEAT_URL: ugyldig URL (tom, for lang, mellomrom/kontrolltegn eller backslash)");
+/** Variabelen API-heartbeaten leses fra - standard i feilmeldingene. WP-OPS2a K3: andre kallere (vakthundens heartbeat) gir sitt EGET variabelnavn, så meldingen peker på riktig innstilling. */
+const UPTIME_URL_ENV = "JARVIS_UPTIME_HEARTBEAT_URL";
+
+/**
+ * WP-OPS2a fiks 1 (A-L7): vert som aldri er et ekte, eksternt overvåkningsmål over https: loopback (127/8, `localhost`, `*.localhost`), privat (10/8, 172.16/12, 192.168/16), link-local (169.254/16, inkl. metadata-adressen
+ * og `metadata.google.internal`) og uspesifisert (0/8). `hostname` kommer fra `URL` og er allerede normalisert (desimal-, hex- og oktalformer er punktum-form, store bokstaver er små). IPv6-literaler avvises av `assertSafeVendorUrl`.
+ * Et vertsnavn kan fortsatt peke til en privat adresse via DNS; dette er et forsvar mot åpenbare feil og SSRF-former, ikke en DNS-garanti.
+ */
+function isNonPublicHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host === "metadata.google.internal") return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m === null) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+/**
+ * https:// (http:// kun mot loopback, for test/lokal proxy); ingen brukerinfo/fragment/mellomrom. Feilmeldingen siterer ALDRI URL-en (nøkkelen står i den).
+ * Fiks-runde 1: (A-L6) den NORMALISERTE URL-en må også bestå `assertSafeVendorUrl` - samme vern som `guardedFetch` kjører ved sending - så validering og utsending er enige (ellers ble en URL godtatt ved oppstart og HVER ping feilet stille som `network`);
+ * (A-L7) https mot loopback/privat/link-local/uspesifisert adresse avvises (`isNonPublicHost`).
+ */
+export function validateHeartbeatUrl(raw: string, envName: string = UPTIME_URL_ENV): URL {
+  if (raw.length === 0 || raw.length > MAX_URL_LENGTH || UNSAFE.test(raw)) throw new HeartbeatConfigError(`${envName}: ugyldig URL (tom, for lang, mellomrom/kontrolltegn eller backslash)`);
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    throw new HeartbeatConfigError("JARVIS_UPTIME_HEARTBEAT_URL: ikke en gyldig URL");
+    throw new HeartbeatConfigError(`${envName}: ikke en gyldig URL`);
   }
-  if (url.username !== "" || url.password !== "") throw new HeartbeatConfigError("JARVIS_UPTIME_HEARTBEAT_URL: brukerinfo i URL er ikke tillatt");
-  if (url.hash !== "") throw new HeartbeatConfigError("JARVIS_UPTIME_HEARTBEAT_URL: fragment (#) er ikke tillatt");
-  if (url.hostname === "") throw new HeartbeatConfigError("JARVIS_UPTIME_HEARTBEAT_URL: mangler vert");
+  if (url.username !== "" || url.password !== "") throw new HeartbeatConfigError(`${envName}: brukerinfo i URL er ikke tillatt`);
+  if (url.hash !== "") throw new HeartbeatConfigError(`${envName}: fragment (#) er ikke tillatt`);
+  if (url.hostname === "") throw new HeartbeatConfigError(`${envName}: mangler vert`);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname))) {
-    throw new HeartbeatConfigError("JARVIS_UPTIME_HEARTBEAT_URL: kun https:// er tillatt (http:// bare mot loopback, for test)");
+    throw new HeartbeatConfigError(`${envName}: kun https:// er tillatt (http:// bare mot loopback, for test)`);
+  }
+  if (url.protocol === "https:" && isNonPublicHost(url.hostname)) {
+    throw new HeartbeatConfigError(`${envName}: https mot localhost, loopback, privat eller link-local adresse er ikke tillatt (bruk et offentlig vertsnavn)`);
+  }
+  try {
+    assertSafeVendorUrl(url.toString());
+  } catch (err) {
+    // `reason` er en fast kode fra et lukket sett (aldri URL-innhold); alt annet gir «ukjent».
+    const reason = err instanceof UnsafeVendorUrlError && /^[a-z_]{1,40}$/.test(err.reason) ? err.reason : "ukjent";
+    throw new HeartbeatConfigError(`${envName}: URL avvist av utsendingsvernet (${reason}) - kun ren vert uten IPv6-literal eller understrek`);
   }
   return url;
 }
@@ -70,18 +102,23 @@ export interface PingResult {
 }
 export type PingFn = (url: string, timeoutMs: number) => Promise<PingResult>;
 
-/** Standard utsending: GET via `guardedFetch`, ingen redirect, svarkroppen leses aldri. */
-export const sendPing: PingFn = async (url, timeoutMs) => {
-  try {
-    const res = await guardedFetch(url, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": "jarvis-api-uptime/1" } });
-    await res.body?.cancel().catch(() => undefined);
-    if (res.status >= 200 && res.status < 300) return { ok: true, status: res.status, reason: null };
-    return { ok: false, status: res.status, reason: `http_${res.status}` };
-  } catch (err) {
-    const name = (err as { name?: string })?.name;
-    return { ok: false, status: null, reason: name === "TimeoutError" || name === "AbortError" ? "timeout" : "network" };
-  }
-};
+/** Utsending: GET via `guardedFetch`, ingen redirect, svarkroppen leses aldri. WP-OPS2a K3: user-agent er valgfri (vakthundens heartbeat bruker sin egen), `sendPing` under er uendret. */
+export function makeSendPing(userAgent: string): PingFn {
+  return async (url, timeoutMs) => {
+    try {
+      const res = await guardedFetch(url, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": userAgent } });
+      await res.body?.cancel().catch(() => undefined);
+      if (res.status >= 200 && res.status < 300) return { ok: true, status: res.status, reason: null };
+      return { ok: false, status: res.status, reason: `http_${res.status}` };
+    } catch (err) {
+      const name = (err as { name?: string })?.name;
+      return { ok: false, status: null, reason: name === "TimeoutError" || name === "AbortError" ? "timeout" : "network" };
+    }
+  };
+}
+
+/** Standard utsending for API-heartbeaten (uendret user-agent). */
+export const sendPing: PingFn = makeSendPing("jarvis-api-uptime/1");
 
 /** Selvsjekken: API-et svarer på sin egen port og `/health` (som kjører beredskapssjekken inkl. databasen) gir 200. Kaster aldri. */
 export function loopbackSelfCheck(port: number, fetchImpl: typeof fetch = fetch, timeoutMs = 3000): () => Promise<boolean> {
@@ -107,6 +144,10 @@ export interface HeartbeatSenderOptions {
   sendTimeoutMs?: number;
   now?: () => Date;
   log?: HeartbeatLog;
+  /** WP-OPS2a K3: prefiks på loggeventene (`<name>_started`, `<name>_selfcheck_failed` ...). Standard `uptime_heartbeat` (uendret for API-et). */
+  name?: string;
+  /** WP-OPS2a K3: user-agent for standard utsending når `send` ikke er gitt. Standard `jarvis-api-uptime/1` (uendret for API-et). */
+  userAgent?: string;
 }
 export type TickOutcome = "sent" | "send_failed" | "silent" | "skipped_busy";
 
@@ -123,9 +164,11 @@ export class HeartbeatSender {
   private readonly sendTimeoutMs: number;
   private readonly now: () => Date;
   private readonly log: HeartbeatLog;
+  private readonly name: string;
 
   constructor(private readonly options: HeartbeatSenderOptions) {
-    this.send = options.send ?? sendPing;
+    this.name = options.name ?? "uptime_heartbeat";
+    this.send = options.send ?? (options.userAgent !== undefined ? makeSendPing(options.userAgent) : sendPing);
     this.selfCheckTimeoutMs = options.selfCheckTimeoutMs ?? 5_000;
     this.sendTimeoutMs = options.sendTimeoutMs ?? 5_000;
     this.now = options.now ?? (() => new Date());
@@ -153,11 +196,11 @@ export class HeartbeatSender {
       if (!healthy) {
         this.silentTicks += 1;
         if (this.silentTicks === 1 || this.silentTicks % LOG_EVERY_N === 0) {
-          this.log({ msg: "uptime_heartbeat_selfcheck_failed", silent_ticks: this.silentTicks, note: "sender IKKE ping (stillhet = alarm hos monitoren)" });
+          this.log({ msg: `${this.name}_selfcheck_failed`, silent_ticks: this.silentTicks, note: "sender IKKE ping (stillhet = alarm hos monitoren)" });
         }
         return "silent";
       }
-      if (this.silentTicks > 0) this.log({ msg: "uptime_heartbeat_selfcheck_recovered", silent_ticks: this.silentTicks });
+      if (this.silentTicks > 0) this.log({ msg: `${this.name}_selfcheck_recovered`, silent_ticks: this.silentTicks });
       this.silentTicks = 0;
       let result: PingResult;
       try {
@@ -166,14 +209,14 @@ export class HeartbeatSender {
         result = { ok: false, status: null, reason: "network" };
       }
       if (result.ok) {
-        if (this.sendFailures > 0) this.log({ msg: "uptime_heartbeat_ping_recovered", failures: this.sendFailures, target: this.options.origin });
+        if (this.sendFailures > 0) this.log({ msg: `${this.name}_ping_recovered`, failures: this.sendFailures, target: this.options.origin });
         this.sendFailures = 0;
         this.lastOkAt = this.now().toISOString();
         return "sent";
       }
       this.sendFailures += 1;
       if (this.sendFailures === 1 || this.sendFailures % LOG_EVERY_N === 0) {
-        this.log({ msg: "uptime_heartbeat_ping_failed", reason: result.reason, target: this.options.origin, consecutive_failures: this.sendFailures });
+        this.log({ msg: `${this.name}_ping_failed`, reason: result.reason, target: this.options.origin, consecutive_failures: this.sendFailures });
       }
       return "send_failed";
     } finally {
@@ -183,7 +226,7 @@ export class HeartbeatSender {
 
   start(): void {
     if (this.timer !== undefined) return;
-    this.log({ msg: "uptime_heartbeat_started", target: this.options.origin, interval_sec: Math.round(this.options.intervalMs / 1000) });
+    this.log({ msg: `${this.name}_started`, target: this.options.origin, interval_sec: Math.round(this.options.intervalMs / 1000) });
     const run = () => void this.tick().catch(() => undefined);
     // Første ping kort etter oppstart (serveren må rekke å lytte), deretter fast intervall. Ingen timer holder prosessen i live.
     this.firstTimer = setTimeout(run, Math.min(this.options.intervalMs, FIRST_TICK_DELAY_MS));

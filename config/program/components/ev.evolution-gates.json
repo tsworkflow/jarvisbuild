@@ -1,0 +1,97 @@
+{
+  "schema_version": "1.0.0",
+  "component_id": "ev.evolution-gates",
+  "title": "Evolusjonens beslutningsporter",
+  "summary": "Rene beslutningsfunksjoner for forslag, radar, avhengighetsport, utrulling, selvhelbredelse, minnevedlikehold, modellruting, personlighet, ressurs og sikkerhetstilpasning; ingen utførelse.",
+  "kind": "module",
+  "canonical_owner": {
+    "plan": "HF2",
+    "subsystem": "EV-3 til EV-21",
+    "d_refs": [
+      "D-418",
+      "D-419"
+    ]
+  },
+  "runtime_state": "active",
+  "verification": "NOT_VERIFIED",
+  "last_verified": null,
+  "evidence_ref": null,
+  "contract": {
+    "version": "0.1.0",
+    "schema_version": null,
+    "files": [
+      "apps/api/src/evolution-source.ts",
+      "modules/self-modification/src/evolution/common.ts",
+      "modules/self-modification/src/evolution/credentials.ts",
+      "modules/self-modification/src/evolution/expression-state.ts",
+      "modules/self-modification/src/evolution/heal.ts",
+      "modules/self-modification/src/evolution/index.ts",
+      "modules/self-modification/src/evolution/maintenance-schedule.ts",
+      "modules/self-modification/src/evolution/memory-maintenance.ts",
+      "modules/self-modification/src/evolution/model-autopilot.ts",
+      "modules/self-modification/src/evolution/personality.ts",
+      "modules/self-modification/src/evolution/proposal.ts",
+      "modules/self-modification/src/evolution/radar.ts",
+      "modules/self-modification/src/evolution/readiness.ts",
+      "modules/self-modification/src/evolution/release-gate.ts",
+      "modules/self-modification/src/evolution/resource.ts",
+      "modules/self-modification/src/evolution/security-adaptation.ts",
+      "modules/self-modification/src/evolution/supply-chain.ts"
+    ],
+    "fingerprint": "sha256:1711c00c95cdef396ea0d2fcc21897735b0d454f11b1816eeac718a627168f41",
+    "changed_at": "2026-11-27T06:04:05.860Z"
+  },
+  "code_paths": [
+    "apps/api/src/evolution-source.ts",
+    "modules/self-modification/src/evolution"
+  ],
+  "state_store": {
+    "tables": [],
+    "planned_tables": [],
+    "runtime_tables": [],
+    "migrations": [],
+    "services": [],
+    "files": []
+  },
+  "events_out": [
+    {
+      "type": "PersonalityProposalDisposition",
+      "schema_version": null,
+      "status": "planned",
+      "idempotency": null,
+      "contract_ref": null
+    },
+    {
+      "type": "RuntimeBaselineChanged",
+      "schema_version": null,
+      "status": "planned",
+      "idempotency": null,
+      "contract_ref": null
+    }
+  ],
+  "events_in": [
+    {
+      "type": "DiagnosticBundleReady"
+    },
+    {
+      "type": "FaultFingerprintMatched"
+    },
+    {
+      "type": "ProgramContractMismatch"
+    }
+  ],
+  "dependencies": [],
+  "risk": {
+    "data_sensitivity": "PRIVATE",
+    "memory_spaces": [],
+    "max_action_class": "none",
+    "authority_domain": "self_change"
+  },
+  "owner": {
+    "role": "owner",
+    "escalation": "eier (se runbook)",
+    "runbook": "docs/runbooks/WPB3_EVOLUTION_CENTERS.md"
+  },
+  "pending_work": [],
+  "notes": []
+}

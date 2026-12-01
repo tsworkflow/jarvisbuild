@@ -5,16 +5,20 @@ import { envInt, systemIdentity } from "@jarvis/contracts";
 import { ownerConfigOrExit, ownerTenantsOrExit } from "./owner.ts";
 import { createWatchdogIncidentBridge, parseIncidentProducerConfig } from "./incident-producers.ts";
 import { createProviderPauseSourceFromPool } from "./provider-pause.ts";
-import { assertRuntimeCredentialsConfigured, assertRuntimeRoleSafe, configFromEnv, ConfirmationStore, createPool, PgApprovalStore, PgDeviceRegistry } from "@jarvis/core";
+import { poolPing, startWatchdogHeartbeat } from "./watchdog-heartbeat.ts";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { enforceLocalModelEndpoints, localModelNoRedirect } from "./local-model-endpoints.ts";
+import { assertRuntimeCredentialsConfigured, assertRuntimeRoleSafe, configFromEnv, ConfirmationStore, createPolicyAuditSinkFromEnv, createPool, installPolicyAuditDrain, PgApprovalStore, PgDeviceRegistry } from "@jarvis/core";
 import { InfraExecutionGate, KillSwitch, OwnerControls, PolicyGateway, createPgInfraModeStore } from "@jarvis/policy";
-import { assertProvidersHaveExplicitPricing, budgetConfigFromEnv, dailySpentOre, ModelGateway, pricingFromEnv, traceSinkFromEnv } from "@jarvis/model-gateway";
+import { assertProvidersHaveExplicitPricing, budgetConfigFromEnv, ClaudeBudgetEnforcer, claudeBudgetConfigFromEnv, dailySpentOre, ModelGateway, pricingFromEnv, traceSinkFromEnv, type ClaudeBudgetConfig } from "@jarvis/model-gateway";
 import {
   DockerTransport, EnvSecretProvider, FallbackSecretProvider, GceTransport, McpZapierTransport, BrowserGatewayTransport, GithubTransport, createGitHubAuth, GmailTransport,
   GoogleCalendarTransport, InfisicalSecretProvider, MemorySearchTransport, TelegramTransport, SlackTransport, DiscordTransport, TwilioTransport, BraveSearchTransport, SentryTransport, GoogleMapsTransport, GoogleSheetsTransport, TavilyTransport, ExaTransport, GooglePlacesTransport, GoogleRoutesTransport, GrafanaTransport, PrometheusTransport, DropboxTransport, NotionTransport, OneDriveTransport, MicrosoftOutlookTransport, N8nTransport, SpotifyTransport, WhatsAppTransport, MakeTransport, OpenAIImagesTransport, TelnyxTransport, RunwayTransport, KlingTransport, GoogleVeoTransport, HiggsfieldTransport, TodoistTransport, TrelloTransport, JiraTransport, LinearTransport, HubSpotTransport, PipedriveTransport, VercelTransport, HomeAssistantTransport, MicrosoftGraphAuth, homeAssistantTools, MeshToolExecutor, resolveModelToolSurface, chatReadTierMeshTools, BACKGROUND_GITHUB_READ, PgGithubRateLimitStore,
   CHAT_ACT_TIER, CHAT_READ_TIER, MODEL_SURFACE_ALLOWLIST, MODEL_SURFACE_QUARANTINE_WRITES, memoryToolDefinitions,
-  ToolGateway, assertManifestInvariants, buildToolManifest, createTurnContext, driveTransportsIfConfigured, firstWaveTools, jobIdentityFor, telegramClassDNotifier, parseDockerMutationTargets, parseGceMutationTargets,
+  ToolGateway, assertManifestInvariants, assertRequestDigestModeValid, buildToolManifest, createTurnContext, driveTransportsIfConfigured, firstWaveTools, jobIdentityFor, telegramClassDNotifier, parseDockerMutationTargets, parseGceMutationTargets,
   INFRA_GATED_TOOL_IDS,
-  configuredGithubRepo, githubReposUnlocked
+  configuredGithubRepo, githubReposUnlocked,
+  configureGoogleOAuthClientSource, createVaultFirstConfigReader, primeGoogleDriveCredentialCheck
 } from "@jarvis/tool-gateway";
 import { BUSINESS_INTERNAL_CREDENTIAL_REF, BusinessInternalSecretProvider, BusinessService, BusinessTransport, OpenLoopService, ScoringService, parseSupportSlaHours } from "@jarvis/business";
 import { SupportService, SupportTransport } from "@jarvis/support";
@@ -33,6 +37,8 @@ import {
 import { ConsentEnforcementService, ConsentService, ConsentTransport } from "@jarvis/consent";
 import { GoogleAdsTransport, GrowthService, GrowthTransport, MetaAdsTransport, marketingMemoryBriefSource } from "@jarvis/growth";
 import { executiveHandler } from "./executive.ts";
+import { createClassCWiring } from "./class-c-wiring.ts";
+import { ClaudeBudgetAlerter, startClaudeBudgetAlerts } from "./claude-budget-surfaces.ts";
 import { parseDailyCapOre, parseToolTurnRoute, resolveJobToolTurnRoute } from "./tool-turn-route.ts";
 import {
   AnthropicAdapter,
@@ -61,7 +67,7 @@ import {
 import { LlmExtractionAdapter, MemoryRetriever, MemoryWriter, createEmbeddingProviderFromEnv } from "@jarvis/memory";
 import { ExecutiveService, ExecutiveTransport, executiveToolDefinitions } from "@jarvis/executive";
 import {
-  WatchdogEmergencyAlertSink, Watchdog, costExplosionCheck, costWarningCheck, databaseCheck, stuckTasksCheck,
+  WatchdogEmergencyAlertSink, Watchdog, costExplosionCheck, costWarningCheck, databaseCheck, stuckTasksAllTenantsCheck,
   parseWatchdogIntervalMs, parseCostHardLimitOre
 } from "@jarvis/watchdog";
 
@@ -87,38 +93,66 @@ try {
 } catch (err) {
   failStartup(err);
 }
+// WP-T1 (JARVIS-102): samme oppstartsvakt som api - en ukjent JARVIS_TOOL_REQUEST_DIGEST (typo) stopper workeren (tom/usatt = off).
+try {
+  assertRequestDigestModeValid(process.env);
+} catch (err) {
+  failStartup(err);
+}
 const queue = new PgTaskQueue(pool);
 const worker = new InProcessWorker(queue);
 
 // BO-09 (§22): worker bruker AI Mesh gjennom ModelGateway med purpose -
 // aldri provider-API direkte, aldri låst til én provider.
+// WP-B4 (D-476): Claude-kreditten - samme miljøvariabler og samme enforcer som api (workeren kaller også modellen: minneuttrekk, sammendrag, delegerte jobber). AV som standard; ugyldig verdi stopper oppstarten.
+let claudeBudgetConfig: ClaudeBudgetConfig | null = null;
+try {
+  claudeBudgetConfig = claudeBudgetConfigFromEnv(process.env);
+} catch (err) {
+  failStartup(err);
+}
+// WP-G4b K4 (D-484, JARVIS-115 d): samme oppstartsvakt for lokale modell-URL-er som i apps/api/src/main.ts (workeren kjører også begrenset innhold gjennom ModelGateway: minneuttrekk, sammendrag, delegerte jobber). Flagg AV = ingenting skjer.
+// FIX-1: en ikke-lokal embedding-URL for minnet KASTER (`memory_embedding_must_be_local:<kode>`, aldri URL i meldingen) og stopper oppstarten som øvrige konfigurasjonsfeil.
+try {
+  await enforceLocalModelEndpoints(process.env, { lookup: (host) => dnsLookup(host, { all: true, verbatim: true }) });
+} catch (err) {
+  failStartup(err);
+}
+// WP-G4b fiks-runde 1 (FIX-5): samme som i apps/api/src/main.ts: med vakten PÅ følger lokale modellkall aldri en omdirigering; AV = main-atferd.
+const noRedirect = localModelNoRedirect(process.env);
+const workerTrace = traceSinkFromEnv("var/worker-traces.jsonl");
+const claudeBudget = claudeBudgetConfig === null ? undefined : new ClaudeBudgetEnforcer({ config: claudeBudgetConfig, pool, trace: workerTrace, actor_person_id: owner.owner_person_id, owner_tenant_id: owner.tenant_id });
 const gateway = new ModelGateway({
   pool,
-  trace: traceSinkFromEnv("var/worker-traces.jsonl"),
+  trace: workerTrace,
   pricing: pricingFromEnv(), // D-399: se apps/api/src/main.ts
   providers: [
     new OpenAiAdapter(),
     new AnthropicAdapter(),
     new GeminiAdapter(),
     new GemmaHostedAdapter(),
-    new LocalOpenAiCompatibleAdapter(),
+    new LocalOpenAiCompatibleAdapter(undefined, undefined, undefined, undefined, undefined, { noRedirect }),
     // D-106: samme lokal-Gemma-registrering som apps/api/src/main.ts - se der for full begrunnelse.
     new LocalOpenAiCompatibleAdapter(
       process.env["JARVIS_GEMMA_LOCAL_URL"],
       // D-340: samme tom-streng-.env-bug som apps/api/src/main.ts - se der for full begrunnelse.
       process.env["JARVIS_GEMMA_LOCAL_MODEL"] || "gemma-local",
       undefined,
-      "gemma_local"
+      "gemma_local",
+      undefined,
+      { noRedirect }
     ),
     new KimiAdapter(),
     new HermesAdapter(),
-    new OllamaAdapter()
+    new OllamaAdapter(undefined, undefined, undefined, { noRedirect })
   ],
   // D-395 (JARVIS-039): workeren hadde INGEN egen budsjettkonfig (falt tilbake til DEFAULT_BUDGET med spend_approved=false) - en godkjenning eieren ga
   // i api gjaldt ikke her. Samme kilde som api: `budgetConfigFromEnv()`.
   budget: budgetConfigFromEnv(),
   // WP-H0 (JARVIS-087): eierens pause/tilbakekall av en modellleverandør, lest LIVE fra `owner_control_state` ved hvert kall - en pause satt via api stanser også workerens modellkall (se provider-pause.ts).
-  providerPause: createProviderPauseSourceFromPool(pool)
+  providerPause: createProviderPauseSourceFromPool(pool),
+  // WP-B4: Claude-kreditten (kun når JARVIS_CLAUDE_BUDGET_USD er satt).
+  ...(claudeBudget !== undefined ? { claudeBudget } : {})
 });
 // JARVIS-006: hver konstruert adapter MÅ ha eksplisitt pris - ingen stille `default_rate`.
 try {
@@ -157,6 +191,10 @@ await deviceRegistry.refresh().catch((err) => {
     error: err instanceof Error ? err.message : String(err)
   }));
 });
+// WP-K (D-471, JARVIS-053): varig policy-journal (AV som standard; `JARVIS_POLICY_AUDIT_SINK=db` skriver hver avgjørelse til `policy_decisions`). Samme sink-kode som api; retensjonssveipet kjører i api.
+// En sink-feil kan aldri endre en avgjørelse (telt i `policy.auditStats()` og sinkens egen statistikk). Uten flagget er `policyAuditSink` null og PolicyGateway bruker ringbufferen som før.
+const policyAuditSink = createPolicyAuditSinkFromEnv(pool);
+if (policyAuditSink) installPolicyAuditDrain(policyAuditSink);
 // v4.0 sovereign-owner (BO-11.1 §2-funn): samme authority-wiring som api -
 // uten denne kjørte workeren i legacy SCOPED-modus for owners D-kall.
 const policy = new PolicyGateway({
@@ -170,8 +208,11 @@ const policy = new PolicyGateway({
   authority: {
     owner_person_id: owner.owner_person_id,
     owner_tenants: ownerTenants
-  }
+  },
+  ...(policyAuditSink ? { auditSink: policyAuditSink.write } : {})
 });
+// WP-AUTH2a (JARVIS-014): deterministisk klasse C-behandling, samme kobling som i main.ts (API/worker-parity). Modus AV (standard) sender ingen option = gatewayen er identisk med main.
+const classCWiring = createClassCWiring(process.env);
 // D-181 (BLOCKER B1, D184): hoistet til en NAVNGITT konstant (var tidligere
 // inline i ToolGateway-konstruksjonen) slik at NØYAKTIG SAMME
 // `SecretProvider`-instans også kan injiseres i `WatchdogEmergencyAlertSink`
@@ -197,8 +238,14 @@ const toolSecretProvider = githubAuth.secretProvider(baseToolSecretProvider);
 // Del 3 (JARVIS-013/043): samme HÅRDE klasse D-pipeline som API-prosessen (API/worker-parity); varsleren bindes rett under.
 const toolGateway = new ToolGateway(pool, policy, toolSecretProvider, ownerControls, infisicalSecretProvider, {
   classDPipeline: { enforce: true },
-  credentialBinding: { owner_person_id: owner.owner_person_id, owner_tenants: ownerTenants, internalRefs: new Set([BUSINESS_INTERNAL_CREDENTIAL_REF]) }
+  credentialBinding: { owner_person_id: owner.owner_person_id, owner_tenants: ownerTenants, internalRefs: new Set([BUSINESS_INTERNAL_CREDENTIAL_REF]) },
+  ...classCWiring.options
 });
+if (classCWiring.log) (classCWiring.invalid ? console.error : console.log)(JSON.stringify(classCWiring.log));
+// WP-K (D-471, JARVIS-056): samme hvelv-først-lesing av Google-klientens id/secret som apps/api/src/main.ts (API/worker-parity) - miljøet er en LOGGET-DEPRECATED fallback, og Drive-sjekken
+// (`driveTransportsIfConfigured()` under) måles hvelv-bevisst ÉN gang her, FØR `firstWaveTools()`.
+configureGoogleOAuthClientSource(createVaultFirstConfigReader({ vault: infisicalSecretProvider }));
+await primeGoogleDriveCredentialCheck((ref) => toolSecretProvider.get(ref));
 const businessService = new BusinessService(pool);
 // UA-3 next slice (D-53): samme OpenLoopService-wiring som api - workeren sin
 // mesh-tool-executor maa kunne kalle de nye business-handlingene identisk.
@@ -354,7 +401,7 @@ const microsoftGraphAuth = new MicrosoftGraphAuth({
   persist: (value) => toolGateway.setSecret("JARVIS_MICROSOFT_REFRESH_TOKEN", value)
 });
 // D-433: ÉN lokal embedding-leverandør for minneverktøyet (samme env-styrte factory som api; `assertLocalEmbedding` stopper en sky-provider).
-const memoryEmbedding = createEmbeddingProviderFromEnv();
+const memoryEmbedding = createEmbeddingProviderFromEnv(process.env, { noRedirect });
 for (const tool of firstWaveTools({
   email: new GmailTransport(), calendar: new GoogleCalendarTransport(),
   github: new GithubTransport(githubRateLimitController), telegram: telegramTransport,
@@ -576,7 +623,8 @@ toolGateway.setClassDNotifier(telegramClassDNotifier({
 const watchdogAlertSink = new WatchdogEmergencyAlertSink(telegramTransport, toolSecretProvider);
 const watchdog = new Watchdog(watchdogAlertSink, killSwitch);
 watchdog.register(databaseCheck(pool));
-watchdog.register(stuckTasksCheck(pool, owner.tenant_id));
+// WP-OPS2a K2 (JARVIS-041): workeren claimer på tvers av tenants, så fastlåste jobber telles i ALLE tenants (ikke bare eierens); meldingen er uendret så lenge det finnes én tenant. Eierens tenant vurderes alltid først (fiks 1, A-L5).
+watchdog.register(stuckTasksAllTenantsCheck(pool, { ownerTenantId: owner.tenant_id }));
 // D-187 (BLOCKER B2, arkitekt-order D187 mot PR #96): begge miljøvariablene
 // valideres FØR bruk - `parseCostHardLimitOre`/`parseWatchdogIntervalMs`
 // kaster ved enhver eksplisitt oppgitt, ugyldig verdi (fail-closed oppstart)
@@ -612,6 +660,14 @@ setInterval(
       .catch((err) => console.error(JSON.stringify({ msg: "watchdog_tick_error", error: (err as Error).message }))),
   WATCHDOG_INTERVAL_MS
 );
+// WP-OPS2a K3: ekstern dead man's switch for vakthunden. AV uten URL-variabelen (ingen timer, ingen utgående kall; se watchdog-heartbeat.ts). Pinger eierens EGEN monitor kun mens siste FULLFØRTE tikk er ferskt og databasen svarer; stillhet er alarmen.
+// Kaster aldri (ugyldig konfig logges uten URL og starter ikke), og timerne er unref - workeren kan ikke velte av denne.
+startWatchdogHeartbeat({ watchdog, watchdogIntervalMs: WATCHDOG_INTERVAL_MS, dbPing: poolPing(pool) });
+// WP-B4 (D-476): Telegram-varsel om Claude-kreditten (50/75/90/100 % og tempo over 1,3 × kurven) - ÉN gang per terskel per kredittperiode, via vakthundens eksisterende varslingsvei (samme sink som `costWarningCheck`,
+// D-395). Kun eierens tenant. AV uten JARVIS_CLAUDE_BUDGET_USD. Ingen modellkall og ingen verktøykall: kun lesing av `cost_events` og skriving av revisjonsmarkører.
+if (claudeBudgetConfig !== null) {
+  startClaudeBudgetAlerts(new ClaudeBudgetAlerter({ pool, config: claudeBudgetConfig, tenantId: owner.tenant_id, ownerPersonId: owner.owner_person_id, sink: watchdogAlertSink }));
+}
 
 // REMEDIERING DEL 2 (JARVIS-010): kodejobber kjører KUN i en per-jobb-container med eksplisitt policy
 // (ikke-root, read-only rootfs, ressursgrenser, egress via allowlistet proxy, ingen arvede secrets) -
@@ -737,7 +793,7 @@ worker.register(
   "knowledge-ingest-email",
   emailIngestHandler({
     pool, toolGateway, // D-396 (JARVIS-031): samme embedding-leverandør som api (env-styrt) - ikke en hardkodet LocalHashEmbedding i workeren.
-    embeddings: createEmbeddingProviderFromEnv(), visionGateway: gateway, registry: knowledgeRegistry
+    embeddings: createEmbeddingProviderFromEnv(process.env, { noRedirect }), visionGateway: gateway, registry: knowledgeRegistry
   })
 );
 

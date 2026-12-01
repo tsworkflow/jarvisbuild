@@ -35,9 +35,15 @@ importers:
       '@jarvis/business':
         specifier: workspace:*
         version: link:../../modules/business
+      '@jarvis/comms':
+        specifier: workspace:*
+        version: link:../../modules/comms
       '@jarvis/consent':
         specifier: workspace:*
         version: link:../../modules/consent
+      '@jarvis/context':
+        specifier: workspace:*
+        version: link:../../modules/context
       '@jarvis/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -238,6 +244,61 @@ importers:
         specifier: 16.14.0-beta.17
         version: 16.14.0-beta.17
 
+  modules/comms:
+    dependencies:
+      '@jarvis/business':
+        specifier: workspace:*
+        version: link:../business
+      '@jarvis/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@jarvis/conversation-graph':
+        specifier: workspace:*
+        version: link:../conversation-graph
+      '@jarvis/core':
+        specifier: workspace:*
+        version: link:../core
+      '@jarvis/knowledge':
+        specifier: workspace:*
+        version: link:../knowledge
+      '@jarvis/memory':
+        specifier: workspace:*
+        version: link:../memory
+      '@jarvis/tool-gateway':
+        specifier: workspace:*
+        version: link:../tool-gateway
+      pg:
+        specifier: ^8.16.3
+        version: 8.23.0
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
+    devDependencies:
+      '@jarvis/policy':
+        specifier: workspace:*
+        version: link:../policy
+      '@types/pg':
+        specifier: ^8.15.6
+        version: 8.21.0
+      embedded-postgres:
+        specifier: 16.14.0-beta.17
+        version: 16.14.0-beta.17
+
+  modules/connector-sdk:
+    dependencies:
+      '@jarvis/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@jarvis/core':
+        specifier: workspace:*
+        version: link:../core
+      '@jarvis/tool-gateway':
+        specifier: workspace:*
+        version: link:../tool-gateway
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
+
   modules/consent:
     dependencies:
       '@jarvis/contracts':
@@ -346,6 +407,22 @@ importers:
       embedded-postgres:
         specifier: 16.14.0-beta.17
         version: 16.14.0-beta.17
+
+  modules/empire:
+    dependencies:
+      '@jarvis/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
+    devDependencies:
+      '@jarvis/policy':
+        specifier: workspace:*
+        version: link:../policy
+      '@jarvis/tool-gateway':
+        specifier: workspace:*
+        version: link:../tool-gateway
 
   modules/erasure:
     dependencies:

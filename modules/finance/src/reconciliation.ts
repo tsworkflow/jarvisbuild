@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { JsonValue, MemorySpace } from "@jarvis/contracts";
+import { clipRedacted } from "@jarvis/core";
 import { withMemoryTransaction } from "@jarvis/memory";
 import { SUBMIT_INFLIGHT_LEASE_MS } from "./submit-guard.ts";
 
@@ -743,7 +744,8 @@ export class FinanceReconciliationService {
 }
 
 function errorCode(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  // skann FØRST (et token består av tegn som tegnklassen under slipper gjennom), tegnrens og kutt etterpå - lagres i finance_reconciliation_runs.error_message, returneres i `checks` og logges (fiks-runde 1, review B L2)
+  const raw = clipRedacted(err instanceof Error ? err.message : String(err), 2000);
   return raw.replace(/[^A-Za-z0-9_:.-]/g, "_").slice(0, 80);
 }
 

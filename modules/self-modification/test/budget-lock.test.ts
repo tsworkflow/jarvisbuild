@@ -7,7 +7,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPool, runMigrations } from "@jarvis/core";
 import { startLeasedEmbeddedPostgres } from "@jarvis/core/testing";
-import { BUDGET_HARD_CEILINGS, BudgetLock, ChangeLedger, ConstitutionError, buildConstitution, startOfUtcDay, type LedgerCounter } from "../src/index.ts";
+import { BUDGET_HARD_CEILINGS, BudgetLock, ChangeLedger, ConstitutionError, buildConstitution, startOfUtcDay, type BudgetCaps, type LedgerCounter } from "../src/index.ts";
 
 /** EV-0 (D-409): budsjettlåser - ren logikk + ekte Postgres (telling fra endringsregisteret). */
 const repoManifest = (): Record<string, unknown> =>
@@ -16,7 +16,11 @@ const code = (fn: () => unknown): string => {
   try { fn(); } catch (err) { return (err as ConstitutionError).code ?? `other:${(err as Error).message}`; }
   return "no_error";
 };
-const CAPS = { max_auto_merges_per_day: 2, max_deploys_per_day: 1, max_owner_proposals_per_day: 3, max_evolution_cost_ore_per_month: 1000 };
+const CAPS: BudgetCaps = {
+  max_auto_merges_per_day: 2, max_deploys_per_day: 1, max_deploys_per_hour: 1, max_owner_proposals_per_day: 3, max_evolution_cost_ore_per_month: 1000,
+  max_radar_cost_ore_per_month: 200, max_eval_cost_ore_per_month: 300, max_redteam_cost_ore_per_month: 100, max_shadow_cost_ore_per_month: 100, max_review_cost_ore_per_month: 300,
+  owner_time_budget_minutes_per_week: 120, max_owner_minutes_per_autonomous_change: 10
+};
 const fixed = (iso: string) => () => new Date(iso);
 const counter = (n: number): LedgerCounter => ({ countSince: async () => n });
 
@@ -143,5 +147,44 @@ describe("C: telling fra ekte endringsregister", () => {
     const ledger = new ChangeLedger(appPool);
     const tomorrow = new BudgetLock(CAPS, ledger, fixed(new Date(Date.now() + 36 * 3600_000).toISOString()));
     expect(await tomorrow.checkAutoMerge()).toMatchObject({ allowed: true, used: 0 });
+  });
+
+  it("C4: (WP-EV0 fix2, B-N6) en FREMTIDSDATERT rad (rå INSERT med `at` = år 2999, slik app-rollen kan skrive den, migrasjon 075) forgifter ikke tellingen: den teller verken i dag, i morgen eller om 400 dager", async () => {
+    const ledger = new ChangeLedger(appPool);
+    const dayStart = startOfUtcDay(new Date());
+    const before = await ledger.countSince(dayStart, ["merged"], ["E0", "E1"]);
+    for (let i = 0; i < 3; i++) {
+      await appPool.query(
+        `INSERT INTO evolution_change_ledger (change_id, change_class, decision, constitution_digest, subject, paths, branch, head_sha, evidence, recorded_by, at)
+         VALUES ($1, 'E1', 'merged', $2, 's', ARRAY['x'], 'b', $3, $4, 'forger', '2999-01-01T00:00:00Z'::timestamptz)`, [`fut-${i}`, DIGEST, SHA, JSON.stringify({ ci_green: true })]
+      );
+    }
+    expect(await ledger.countSince(dayStart, ["merged"], ["E0", "E1"])).toBe(before);
+    expect(await ledger.countSince("1970-01-01T00:00:00Z", ["merged"], ["E0", "E1"])).toBe(before);
+    for (const days of [1.5, 400]) {
+      const lock = new BudgetLock(CAPS, ledger, fixed(new Date(Date.now() + days * 86_400_000).toISOString()));
+      expect(await lock.checkAutoMerge(), `+${days} døgn`).toMatchObject({ allowed: true, used: 0 });
+    }
+    // og kontrollen: en vanlig rad (at = nå) teller fortsatt, også rett etter at den ble skrevet
+    await ledger.append(entry("c4-normal", "E1", "merged"));
+    expect(await ledger.countSince(dayStart, ["merged"], ["E0", "E1"])).toBe(before + 1);
+  });
+
+  it("C5: (WP-EV0 fix2, B-N6) øvre grense er `clock_timestamp()`, ikke `now()`: en rad skrevet og committet ETTER at leserens transaksjon startet teller likevel (`now()` er transaksjonens starttid og ville utelatt raden: en undertelling, fail-open)", async () => {
+    const dayStart = startOfUtcDay(new Date());
+    const reader = await appPool.connect();
+    try {
+      await reader.query("BEGIN");
+      await reader.query("SELECT now()"); // fester transaksjonens starttid (T1)
+      const before = await new ChangeLedger(reader).countSince(dayStart, ["merged"], ["E0", "E1"]);
+      await new Promise((resolve) => setTimeout(resolve, 30)); // skriveren starter garantert etter T1
+      await new ChangeLedger(appPool).append(entry("c5-written-after-reader-start", "E1", "merged")); // egen transaksjon, committet før neste telling
+      const sameTx = await reader.query<{ same: boolean }>("SELECT (now() < (SELECT max(at) FROM evolution_change_ledger WHERE change_id = 'c5-written-after-reader-start')) AS same");
+      expect(sameTx.rows[0]!.same, "forutsetning: raden har `at` etter leserens now()").toBe(true);
+      expect(await new ChangeLedger(reader).countSince(dayStart, ["merged"], ["E0", "E1"])).toBe(before + 1);
+    } finally {
+      await reader.query("ROLLBACK").catch(() => undefined);
+      reader.release();
+    }
   });
 });

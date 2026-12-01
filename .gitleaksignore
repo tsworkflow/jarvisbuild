@@ -143,3 +143,97 @@ b7d403a9ab1b979dfd72cf882f65df28399f60a4:.gitleaksignore:generic-api-key:131
 # etikett + flaggliste. Verifisert manuelt: ingen hemmelighet (kun JARVIS_*-flaggnavn og «ikke-satt»). Etiketten i porten er endret (se neste commit), men evidensfilen er den ekte utskriften og
 # endres ikke, og commit-en er allerede publisert (aldri force push).
 c98488190cb505052121112a15568171a873a1ef:docs/evidence/2026-10-10-hf-0-gate.md:generic-api-key:22
+
+# WP-D3 (D-459): test fixture idempotency_key in the route-boundary test (a literal probe value for a 404 check, not a credential). Replaced by a neutral value in the
+# following commit; this entry covers the historical commit only.
+3bd13fb82290eb2813aa638deb7e0b8fe074e373:apps/api/test/wpd3-growth-routes.test.ts:generic-api-key:38
+# WP-G1 (D-463): fem VERIFISERTE falske positiver i testfiksturer. Verifisert manuelt: ingen nøkkel, token eller passord noe sted her.
+#  - `discord-client-id`: en 18-sifret Discord-«snowflake» (offentlig ID-format, brukt som falsk mottaker-/kontoid i normaliserings- og policytester) ved siden av ordet «discord».
+#  - `generic-api-key`: et falskt Twilio-meldings-SID (`SM` + 32 heksadesimale tegn, ren testverdi) ved siden av testvariabelen FAKE_TOKEN.
+# Fiksturene er byttet til verdier bygget ved kjøring i en senere commit (ingen bokstavelig ID-lignende streng i kildekoden lenger), men gitleaks skanner hele historikken og de opprinnelige commitene
+# er en del av grenens historikk.
+7bcf7851a0ece620466264207422c733fc38ef47:modules/conversation-graph/test/wpg1-channels.test.ts:discord-client-id:48
+7bcf7851a0ece620466264207422c733fc38ef47:modules/conversation-graph/test/wpg1-channels.test.ts:discord-client-id:140
+e8c23d4aaf5fefed111a0fa7e05145196e608b57:modules/comms/test/policy.test.ts:discord-client-id:49
+37a608f3db1fa52ce36694342152f439b5ffd695:modules/comms/test/adapters-extra.test.ts:generic-api-key:226
+37a608f3db1fa52ce36694342152f439b5ffd695:modules/comms/test/adapters-extra.test.ts:generic-api-key:233
+
+# WP-G3 (D-465): tre vision-tester (g3-ha-source, g3-ha-pipeline og apps/api wpg3-vision-runtime) hadde en konstant med et oppdiktet, tilfeldig utseende «kanari»-token som testene bruker til å bevise at
+# et Home Assistant-token aldri havner i feilkoder, logg eller database. Verdiene er rene testkonstanter (ingen ekte HA, ingen ekte credential); regelen generic-api-key slo til på navn + entropi.
+# Verdiene er erstattet av nøytrale tekster i en senere commit; disse oppføringene dekker kun de historiske commit-ene.
+71ec3924d33c259a337982da7817be65921bdfbd:modules/vision/test/g3-ha-source.test.ts:generic-api-key:13
+71ec3924d33c259a337982da7817be65921bdfbd:modules/vision/test/g3-ha-pipeline.test.ts:generic-api-key:24
+2d332d71c132feb8e19a464ecb574c6db80eda62:apps/api/test/wpg3-vision-runtime.test.ts:generic-api-key:168
+
+# WP-N1 (D-477): gitleaks' generic-api-key rule flagged a test constant in
+# apps/api/test/wpn1-job-status.test.ts (commit e498cdf5, line 38): a Norwegian
+# test sentence (it contains the word HEMMELIG, i.e. "secret") assigned to a
+# constant whose name started with SECRET_. The sentence is a plain test string
+# used to prove that a locked job's result is withheld from cloud models; it is
+# not a credential, key, token or password. Verified manually. The constants were
+# renamed away from SECRET_* in a later commit, but gitleaks scans full history
+# and the original commit stays in the branch history. NB: the commit hash
+# changes when the N1 commits are cherry-picked onto main (PR day); add the new
+# fingerprint printed by `gitleaks detect --log-opts="origin/main..HEAD"` next to
+# this one.
+e498cdf5790872e61e91b658b30b31e45a5f42d8:apps/api/test/wpn1-job-status.test.ts:generic-api-key:38
+
+# WP-G2c (D-483): gitleaks' generic-api-key flagget testkonstanten `SENTINEL_PASSWORD` (en oppdiktet streng) i
+# modules/core/test/wpg2c-pool-connect-timeout.test.ts (commit 924fc6ac). Verifisert manuelt: det er en oppdiktet,
+# distinkt streng som testen oppretter som passord for en rolle i en kortlevd, innebygd test-Postgres (aldri en ekte
+# hemmelighet, ingen tjeneste, ingen vault-verdi) for å bevise at en feilmelding aldri inneholder passordet. Verdien er
+# byttet til en ikke-utløsende streng i en senere commit, men gitleaks skanner hele historikken og den opprinnelige
+# commiten er publisert (historikk omskrives ikke).
+924fc6ac32579134625cb7afd50d88b091733571:modules/core/test/wpg2c-pool-connect-timeout.test.ts:generic-api-key:26
+
+# WP-N1b fiks-runde 2 (FIX-A): gitleaks' generic-api-key rule flagged a TEST FIXTURE list in
+# apps/api/test/support/n1b-unknown-ids.ts (commit 2f4965af, line 13): ten environment-variable NAMES
+# (made-up, finance-looking credential references of the form JARVIS_<NAME>_SECRET/_KEY/_TOKEN) written one after
+# another in a string array; the rule reads `<key-word>", "<next name>` as a key/value pair. No value of any kind exists
+# here: the names are inputs to a test that proves unknown credential references are withheld from cloud models
+# (they are never resolved against a vault or sent anywhere). Verified manually. The list was rebuilt from plain stems
+# in a later commit, so the current file no longer triggers the rule, but gitleaks scans full history and the original
+# commit stays in the branch history (merged with a two-parent merge commit, so the hash stays stable).
+2f4965af13da245508ed3c5926553754247a5672:apps/api/test/support/n1b-unknown-ids.ts:generic-api-key:13
+# WP-V2 (D-488): gitleaks' generic-api-key rule flagged a test constant in
+# apps/voice-gateway/test/wpv2-k1-crash-protection.test.ts (commit 97b8b758, line 118):
+# the sample Sec-WebSocket-Key nonce from RFC 6455 section 1.3 (it base64-decodes to
+# the ASCII text 'the sample nonce'), used by a raw-socket test to send a hand-built
+# HTTP upgrade request. It is a public protocol example value, not a credential, key,
+# token or password. Verified manually by the independent reviewer and by lead.
+# NB: the commit hash is stable (the V2 branch is merged, never rebased).
+97b8b75803c19aa1bc37932ede5fbbfa5ba40f01:apps/voice-gateway/test/wpv2-k1-crash-protection.test.ts:generic-api-key:118
+
+# WP-SEC2 (commit 350f18c7): six gitleaks false positives in the scanner's own TEST files. Five are `private-key`
+# hits on the literal PEM header `-----BEGIN PRIVATE KEY-----` inside test source (modules/core/test/wpsec2-secret-scan.test.ts
+# lines 75/332/358/406 and wpsec2-structured.test.ts line 46); every key BODY is generated at run time by the test helper
+# `body(n)` from a deterministic synthetic generator and no key material exists in the repository. One is a
+# `generic-api-key` hit (wpsec2-secret-scan.test.ts line 322) on a list of benign strings the scanner must NOT redact
+# (a trace id, the public RFC 4122 example UUID, a base64 data-URI of synthetic bytes). Verified manually by the lead;
+# the commit stays in branch history (two-parent merge), so the fingerprints stay stable.
+350f18c787f617622a4b91ba4bd7936e5b9b4074:modules/core/test/wpsec2-structured.test.ts:private-key:46
+350f18c787f617622a4b91ba4bd7936e5b9b4074:modules/core/test/wpsec2-secret-scan.test.ts:private-key:75
+350f18c787f617622a4b91ba4bd7936e5b9b4074:modules/core/test/wpsec2-secret-scan.test.ts:generic-api-key:322
+350f18c787f617622a4b91ba4bd7936e5b9b4074:modules/core/test/wpsec2-secret-scan.test.ts:private-key:332
+350f18c787f617622a4b91ba4bd7936e5b9b4074:modules/core/test/wpsec2-secret-scan.test.ts:private-key:358
+350f18c787f617622a4b91ba4bd7936e5b9b4074:modules/core/test/wpsec2-secret-scan.test.ts:private-key:406
+
+# WP-SEC2 (2026-11-30): godartet testkorpus. Linje 120 er prosa («commit key: <40 hex>», en syntetisk commit-hash) og linje 121 er et
+# sidenummer-felt («nextPageToken» med syntetisk verdi). Verifisert manuelt: ingen hemmelighet. Linjene kan ikke endres uten å svekke
+# korpuset (det skal etterligne ekte, godartet logg- og API-tekst), og historikken kan ikke skrives om.
+f462820901be0433b243204c39f9a03f11a37ffc:modules/core/test/fixtures/secret-scan-benign.txt:generic-api-key:120
+f462820901be0433b243204c39f9a03f11a37ffc:modules/core/test/fixtures/secret-scan-benign.txt:generic-api-key:121
+
+# WP-AUTH2a (2026-11-30): testvariabelen «key» (en syntetisk idempotensnøkkel «fix1-l7-persistent») i en adaptertest. Verifisert manuelt:
+# ingen hemmelighet. Variabelen er omdøpt i en senere commit, men historikken kan ikke skrives om.
+5d24766adf3be30221463b5bb73639ddc843f1c0:modules/tool-gateway/test/wpauth2a-fix1-adapters.test.ts:generic-api-key:307
+
+# WP-SEC2 fiks-runde 2 (2026-12-01): N11-testen i wpsec2-fix2-scan.test.ts har en syntetisk serialKey-verdi som skanneren skal redigere
+# (tallsuffiks/serial-kvalifikator testes). Verifisert manuelt: ingen hemmelighet. Historikken kan ikke skrives om.
+95e80af24cf3a18e630282191e1b447bff693872:modules/core/test/wpsec2-fix2-scan.test.ts:generic-api-key:168
+# Samme verdi stod ordrett i kommentaren over i commit 714899a2 (kommentaren er omskrevet uten verdien i en senere commit).
+714899a260d64c48781caeac4461644479a5c0b4:.gitleaksignore:generic-api-key:231
+
+# WP-MCE0 (2026-12-01): domenekonstanten for aggregat-cache-nøkkelen i modules/empire/src/aggregate-cache.ts er en offentlig
+# domeneseparator (en versjonert etikett), ikke en hemmelighet. Verifisert manuelt: ingen nøkkelmateriale i filen. Historikken kan ikke skrives om.
+c826fa48af460d80c66b600a64f04c05b08e0576:modules/empire/src/aggregate-cache.ts:generic-api-key:59

@@ -195,7 +195,7 @@
 </div>
 <div id="enroll">
   <p>Denne enheten er ikke innrullert ennå. Kjør på maskinen som eier Jarvis:
-     <code>pnpm --filter @jarvis/api enroll-ticket</code> (på NAS-en: <code>ops/nas/enroll-device.sh https://adressen-du-ser-i-nettleseren</code>) og åpne lenken den skriver ut, eller lim inn billetten under.</p>
+     <code>pnpm --filter @jarvis/api enroll-ticket --kind web_browser</code> (på NAS-en: <code>ops/nas/enroll-device.sh https://adressen-du-ser-i-nettleseren</code>) og åpne lenken den skriver ut, eller lim inn billetten under.</p>
   <form id="enroll-form">
     <input id="enroll-ticket" placeholder="Innrullerings-billett …" autocomplete="off">
     <button>Innrullér</button>
@@ -573,7 +573,7 @@
 
   /**
    * D-131 (arkitektkontroll av PR #79, funn 2): innrullering krever EKSPLISITT eier-/bootstrap-autoritet - en engangs-
-   * billett fra en lokal eier-handling (`pnpm --filter @jarvis/api enroll-ticket`). Ingen anonym innrullering.
+   * billett fra en lokal eier-handling (`pnpm --filter @jarvis/api enroll-ticket --kind web_browser`). Ingen anonym innrullering.
    */
   async function enrollDevice(privateKey, publicKey, ticket) {
     const pem = pemFromSpki(await crypto.subtle.exportKey("spki", publicKey));

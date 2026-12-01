@@ -2,8 +2,9 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setImmediate } from "node:timers";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildExport, emptyStatus } from "../../backup/lib/state.mjs";
 
 /**
@@ -131,6 +132,14 @@ function run({ env = {}, overrides = {}, ua0 = fakeUa0(), recorder = fakeRecorde
 }
 const rowOf = (text, id) => (text.split("\n").find((l) => l.startsWith(id)) ?? "");
 const evidenceOf = (res) => readFileSync(join(res.outDir, readdirSync(res.outDir).find((f) => f.startsWith("nas-hf1-hf2-gate-"))), "utf8");
+
+// Hvilepunkt mellom testene (WP-OPS2a fiks 1, M7): vitest sender testoppdateringer til hovedprosessen over RPC med en frist på 60 s. Denne filen kjører synkrone `spawnSync`-kall back-til-back (46 s uten last, 72 s under last);
+// over 60 s i ett strekk får event-loopen aldri svaret, og vitest melder «Timeout calling "onTaskUpdate"» som uhåndtert feil (exit 1 selv om alle testene består). Ett løkke-tikk før hver test bryter kjeden, og en romsligere
+// testfrist tåler at den lengste testen brukte 20 s under last (standard 30 s). Samme grep som i `nas-ua0-gate.test.mjs`; ingen påstand er endret.
+beforeEach(async () => {
+  await new Promise((resolve) => setImmediate(resolve));
+});
+vi.setConfig({ testTimeout: 120_000 });
 
 describe("nas-hf1-hf2-gate.sh", () => {
   it("er gyldig bash og tørrkjøringen lister alle 13 sjekker uten å kjøre docker", () => {

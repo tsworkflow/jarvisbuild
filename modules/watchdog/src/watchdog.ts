@@ -1,6 +1,6 @@
 import type pg from "pg";
 import type { KillSwitch } from "@jarvis/policy";
-import { withTenantTransaction } from "@jarvis/core";
+import { listAllTenantIds, withTenantTransaction } from "@jarvis/core";
 
 export type Severity = "info" | "warning" | "critical";
 
@@ -144,6 +144,10 @@ export class Watchdog {
   private readonly lastAlert = new Map<string, { message: string; at: number }>();
   /** WP-E1: valgfri observatør av hvert fullførte tikk. Feil i observatøren påvirker ALDRI vakthunden (logges, aldri kastet), og tikket venter ikke på den. */
   private observer: ((report: WatchdogTickReport) => void | Promise<void>) | undefined;
+  /** WP-OPS2a K3: når siste tikk FULLFØRTE (vakthundens egen klokke, ms). Grunnlaget for den eksterne dead man's switch-en: et hengt eller dødt tikk flytter det aldri. */
+  private lastTickCompletedAt: number | null = null;
+  /** WP-OPS2a fiks 1 (A-L2): MONOTONT tidspunkt (ms, `performance.now()`) da siste tikk FULLFØRTE - kun til å regne alder. Veggklokken (`now`) kan hoppe (NTP, manuell endring) og ville gjort en hengt vakthund fersk eller en frisk gammel. */
+  private lastTickCompletedMono: number | null = null;
 
   constructor(
     private readonly alerts: AlertSink,
@@ -152,7 +156,9 @@ export class Watchdog {
     private readonly checkTimeoutMs = 20_000,
     /** D-395: samme varsel fra samme sjekk sendes på nytt først etter dette (eller straks meldingen endres). Standard 30 minutter. */
     private readonly alertCooldownMs = 30 * 60_000,
-    private readonly now: () => number = () => Date.now()
+    private readonly now: () => number = () => Date.now(),
+    /** WP-OPS2a fiks 1 (A-L2): monoton klokke (ms) for `lastCompletedTickAgeMs`. Standard `performance.now()`; injiseres i tester. */
+    private readonly monotonicNow: () => number = () => performance.now()
   ) {}
 
   register(check: HealthCheck): void {
@@ -172,6 +178,22 @@ export class Watchdog {
   /** Sant mens en tick() faktisk kjører - kun til test-/observabilitetsbruk. */
   isTicking(): boolean {
     return this.ticking;
+  }
+
+  /**
+   * WP-OPS2a K3: tidspunktet (ms, samme klokke som vakthunden) da siste tikk FULLFØRTE, eller `null` før første. Settes KUN når et tikk faktisk er ferdig (alle sjekker kjørt, også de som feilet eller fikk tidsavbrudd) - et hoppet
+   * overlappende tikk setter det ikke, og et tikk som henger (f.eks. en varslingssink som aldri svarer) flytter det ikke. Den eksterne heartbeaten (`apps/api/src/watchdog-heartbeat.ts`) pinger kun mens dette er ferskt.
+   */
+  lastCompletedTickAt(): number | null {
+    return this.lastTickCompletedAt;
+  }
+
+  /**
+   * WP-OPS2a fiks 1 (A-L2): alderen (ms) på siste FULLFØRTE tikk, målt med en MONOTON klokke (`performance.now()`), eller `null` før første. Den eksterne heartbeaten pinger på DENNE, ikke på `Date.now() - lastCompletedTickAt()`: et hopp i veggklokken
+   * (NTP-steg, manuell endring) kan da aldri gjøre en hengt vakthund «fersk» (falske pings) eller en frisk vakthund «gammel» (falsk stillhet). Settes og flyttes sammen med `lastCompletedTickAt` - kun av et FULLFØRT tikk.
+   */
+  lastCompletedTickAgeMs(): number | null {
+    return this.lastTickCompletedMono === null ? null : this.monotonicNow() - this.lastTickCompletedMono;
   }
 
   async tick(): Promise<Alert[]> {
@@ -250,6 +272,8 @@ export class Watchdog {
           console.error(JSON.stringify({ msg: "watchdog_observer_failed", error: (err as Error).message }));
         }
       }
+      this.lastTickCompletedAt = this.now();
+      this.lastTickCompletedMono = this.monotonicNow();
       return fired;
     } finally {
       this.ticking = false;
@@ -278,6 +302,106 @@ export function stuckTasksCheck(pool: pg.Pool, tenantId: string): HealthCheck {
       return n === 0
         ? { ok: true, severity: "info", message: "" }
         : { ok: false, severity: "warning", message: `${n} jobber med utløpt lease` };
+    }
+  };
+}
+
+/** WP-OPS2a K2: maks antall tenants `stuckTasksAllTenantsCheck` vurderer per kjøring (samme øvre grense som sveipene). Flere enn dette meldes som delvis blindhet, aldri avkortet i det stille. */
+export const STUCK_TASKS_MAX_TENANTS = 200;
+/** WP-OPS2a K2: tidsbudsjett for selve telleløkken (under sjekk-fristen på 20 s): uleste tenants regnes som «ikke lest», så en treg database ikke lar kjøringer hope seg opp. */
+export const STUCK_TASKS_READ_BUDGET_MS = 15_000;
+/**
+ * WP-OPS2a fiks 1 (A-L4): `statement_timeout` for HVER tenant-telling (`SET LOCAL`, kun i den tenant-transaksjonen). Budsjettet over sjekkes bare MELLOM tenants; en spørring som henger (ACCESS EXCLUSIVE på `tasks`) overlevde ellers både
+ * sjekk-fristen og budsjettet og holdt en pool-tilkobling for hvert tikk. Postgres avbryter nå spørringen (57014, også ventetid på lås), tenanten telles som «ikke lest», og tilkoblingen frigis.
+ */
+export const STUCK_TASKS_STATEMENT_TIMEOUT_MS = 8_000;
+
+export interface StuckTasksAllTenantsOptions {
+  /** Overstyrer `STUCK_TASKS_MAX_TENANTS` (tester). */
+  maxTenants?: number;
+  /** Overstyrer `STUCK_TASKS_READ_BUDGET_MS` (tester). */
+  budgetMs?: number;
+  /** Klokke i ms (tester). */
+  now?: () => number;
+  /** WP-OPS2a fiks 1 (A-L5): eierens tenant. Vurderes ALLTID først - også når katalogen er lengre enn `maxTenants` og eieren (sortert på tenant_id) ellers ville falt utenfor. Tom/usatt = som før. */
+  ownerTenantId?: string;
+  /** WP-OPS2a fiks 1 (A-L4): overstyrer `STUCK_TASKS_STATEMENT_TIMEOUT_MS` (tester). */
+  statementTimeoutMs?: number;
+}
+
+/**
+ * WP-OPS2a K2 (JARVIS-041-resten): `stuckTasksCheck(pool, tenantId)` teller kun ÉN tenant, men workeren claimer på tvers av tenants (`007_claim_function.sql`): en fastlåst jobb i en business-tenant var usynlig for vakthunden. Denne sjekken
+ * teller utløpt lease i HVER tenant (`listAllTenantIds` + `withTenantTransaction` per tenant, samme RLS-trygge mønster som `stuckTasksCheck` og sveipene) og beholder navn, runbook, nedkjøling og meldingsform.
+ *  - Meldingen er IDENTISK med den gamle når katalogen har nøyaktig én tenant (`N jobber med utløpt lease`); med flere tenants får den suffikset ` (i k tenants)` (k = tenants som har fastlåste jobber).
+ *  - Delvis blindhet er ALDRI «0 = frisk»: en opptellingsfeil, en tenant som ikke kan leses (eller ikke rekkes innen tidsbudsjettet), en tom katalog og flere enn `maxTenants` gir `ok:false` (warning). En feilende tenant stopper ikke de øvrige.
+ *  - Fiks-runde 1 (A-L3): er ALLE de vurderte tenantene uleste (en RLS-/rettighetsfeil på `tasks`, en hengt lås, et budsjett som gikk ut før første tenant) er vakthunden blind for jobber - da er det `critical`, som den gamle sjekken (den kastet, og
+ *    Watchdog gjorde det til `critical`). Delvis blindhet er fortsatt `warning`. Årsakene (SQLSTATE) står i loggen `watchdog_stuck_tasks_tenant_read_failed`, aldri i meldingen.
+ *  - Fiks-runde 1 (A-L4): hver tenant-telling har `SET LOCAL statement_timeout` (8 s), så en spørring som henger avbrytes av Postgres. (A-L5): `ownerTenantId` vurderes alltid først.
+ *  - Aldri tenant-id og aldri rå feiltekst i melding eller logg: kun antall og SQLSTATE-koder (feilteksten kan sitere tenant-id eller rader).
+ *  - Opptellingen er stille (`quiet`): sjekken kjører hvert minutt og skal ikke legge en ny loggrad per tikk.
+ */
+export function stuckTasksAllTenantsCheck(pool: pg.Pool, options: StuckTasksAllTenantsOptions = {}): HealthCheck {
+  const maxTenants = options.maxTenants ?? STUCK_TASKS_MAX_TENANTS;
+  const budgetMs = options.budgetMs ?? STUCK_TASKS_READ_BUDGET_MS;
+  const clock = options.now ?? (() => Date.now());
+  const statementTimeoutMs = Math.max(1, Math.trunc(options.statementTimeoutMs ?? STUCK_TASKS_STATEMENT_TIMEOUT_MS));
+  const owner = typeof options.ownerTenantId === "string" && options.ownerTenantId.length > 0 ? options.ownerTenantId : undefined;
+  const fail = (severity: Severity, message: string): { ok: false; severity: Severity; message: string } => ({ ok: false, severity, message });
+  const warn = (message: string): { ok: false; severity: Severity; message: string } => fail("warning", message);
+  return {
+    name: "stuck_tasks",
+    runbook: "docs/runbooks/TIER1_RUNBOOKS.md#worker",
+    async run() {
+      let found: string[];
+      try {
+        // ÉN ekstra rad over grensen avslører at katalogen er lengre enn det vi vurderer.
+        found = await listAllTenantIds(pool, maxTenants + 1, { quiet: true });
+      } catch (err) {
+        console.warn(JSON.stringify({ msg: "watchdog_stuck_tasks_enumeration_failed", error_name: (err as Error).name }));
+        return warn("tenant-oppregning feilet - jobber med utløpt lease er ikke vurdert");
+      }
+      if (found.length === 0) return warn("ingen tenants funnet - jobber med utløpt lease er ikke vurdert");
+      const truncated = found.length > maxTenants;
+      // Eieren først (A-L5): ellers kan en lang katalog kutte eieren bort. `found` er katalogen; `ordered` er rekkefølgen vi leser i.
+      const ordered = owner === undefined ? found : [owner, ...found.filter((id) => id !== owner)];
+      const tenants = truncated ? ordered.slice(0, maxTenants) : ordered;
+      const startedAt = clock();
+      let stuck = 0;
+      let stuckTenants = 0;
+      let unread = 0;
+      const sqlstates = new Set<string>();
+      for (const tenantId of tenants) {
+        if (clock() - startedAt > budgetMs) {
+          unread += 1;
+          sqlstates.add("budget");
+          continue;
+        }
+        try {
+          const n = await withTenantTransaction(pool, tenantId, async (client) => {
+            await client.query(`SET LOCAL statement_timeout = ${statementTimeoutMs}`);
+            const result = await client.query(`SELECT count(*)::int AS n FROM tasks WHERE status = 'running' AND lease_expires_at < now()`);
+            return (result.rows[0] as { n: number }).n;
+          });
+          if (n > 0) {
+            stuck += n;
+            stuckTenants += 1;
+          }
+        } catch (err) {
+          unread += 1;
+          const code = (err as { code?: unknown }).code;
+          sqlstates.add(typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : "error");
+        }
+      }
+      if (unread > 0) console.warn(JSON.stringify({ msg: "watchdog_stuck_tasks_tenant_read_failed", unread, tenants: tenants.length, reasons: [...sqlstates].sort() }));
+      const parts: string[] = [];
+      if (stuck > 0) {
+        const suffix = tenants.length > 1 || truncated ? ` (i ${stuckTenants} ${stuckTenants === 1 ? "tenant" : "tenants"})` : "";
+        parts.push(`${stuck} jobber med utløpt lease${suffix}`);
+      }
+      if (unread > 0) parts.push(`${unread} av ${tenants.length} tenants kunne ikke leses`);
+      if (truncated) parts.push(`flere enn ${maxTenants} tenants (de øvrige er ikke vurdert)`);
+      if (parts.length === 0) return { ok: true, severity: "info", message: "" };
+      return fail(unread === tenants.length ? "critical" : "warning", parts.join("; "));
     }
   };
 }

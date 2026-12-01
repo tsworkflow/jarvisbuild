@@ -1,0 +1,201 @@
+{
+ "baseline": "origin/main",
+ "baseline_sha": "5bba018b71cb45a1d034728ad710960a5d3af03b",
+ "scenarios": [
+  {
+   "id": "S1.created",
+   "out": {
+    "external_id": "7",
+    "data": {
+     "number": "7",
+     "html_url": "https://example.invalid/pr/7",
+     "created": true
+    }
+   },
+   "err": null,
+   "errorOwnProperties": null,
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S2.legacy422+existing",
+   "out": {
+    "external_id": "5",
+    "data": {
+     "number": "5",
+     "html_url": "https://example.invalid/pr/5",
+     "created": false
+    }
+   },
+   "err": null,
+   "errorOwnProperties": null,
+   "requests": [
+    "POST /repos/owner/repo/pulls",
+    "GET /repos/owner/repo/pulls?state=open&head=owner%3Afeature%2Fx&base=main"
+   ]
+  },
+  {
+   "id": "S3.documented422+existing",
+   "out": null,
+   "err": "github_api_error_422:Validation Failed",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S4.generic422+none",
+   "out": null,
+   "err": "github_api_error_422:Validation Failed",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S5.generic422+existing",
+   "out": null,
+   "err": "github_api_error_422:Validation Failed",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S6.legacy422+none",
+   "out": null,
+   "err": "github_api_error_422:Validation Failed: A pull request already exists",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls",
+    "GET /repos/owner/repo/pulls?state=open&head=owner%3Afeature%2Fx&base=main"
+   ]
+  },
+  {
+   "id": "S7.generic422+lookupFails",
+   "out": null,
+   "err": "github_api_error_422:Validation Failed",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S8.legacy422+crossfork",
+   "out": {
+    "external_id": "5",
+    "data": {
+     "number": "5",
+     "html_url": "https://example.invalid/pr/5",
+     "created": false
+    }
+   },
+   "err": null,
+   "errorOwnProperties": null,
+   "requests": [
+    "POST /repos/owner/repo/pulls",
+    "GET /repos/owner/repo/pulls?state=open&head=owner%3Aforkeier%3Afeature%2Fx&base=main"
+   ]
+  },
+  {
+   "id": "S9.403",
+   "out": null,
+   "err": "github_api_error_403:Resource not accessible by integration",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S10.documented422-as-strings+existing",
+   "out": null,
+   "err": "github_api_error_422:Validation Failed",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S11.422-without-json+existing",
+   "out": null,
+   "err": "github_api_error_422:UNCLASSIFIED_ERROR_BODY",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  },
+  {
+   "id": "S12.404",
+   "out": null,
+   "err": "github_api_error_404:Not Found",
+   "errorOwnProperties": [
+    "httpStatus",
+    "message",
+    "name",
+    "rateLimitClassification",
+    "retryable",
+    "stack"
+   ],
+   "requests": [
+    "POST /repos/owner/repo/pulls"
+   ]
+  }
+ ]
+}

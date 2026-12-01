@@ -12,10 +12,13 @@ import {
 import { createHash, createHmac } from "node:crypto";
 import type pg from "pg";
 import { AccessTokenCache, bearerFor, type RefreshedToken, dropboxRefreshExchange, microsoftRefreshExchange, spotifyRefreshExchange } from "./oauth-refresh.ts";
-import type { JsonValue } from "@jarvis/contracts";
+import { CANONICAL_GITHUB_REPO, parseGithubRepoSlug, type JsonValue } from "@jarvis/contracts";
 import type { ToolInvocationContext, ToolTransport } from "./gateway.ts";
+import { createVaultFirstConfigReader, readEnvConfig, type ConfigReader, type VaultFirstConfigReader } from "./oauth-client-config.ts";
 import { GithubRateLimitedError, GithubRateLimitController } from "./github-rate-limit-controller.ts";
+import { abortableSleep, throwIfAborted } from "./call-signal.ts";
 
+import { redactForLog } from "@jarvis/core";
 /**
  * UA-2 P1B-A HOST FIX #1 (2026-08-16, host-funn run_id `3af67dab`): den
  * TIDLIGERE `googleAccessToken()` samlet ALLE token-endepunkt-feil til
@@ -175,9 +178,24 @@ export function parseGoogleAuthFailureReason(reason: string): GoogleAuthErrorCla
  * aldri). Konto-/tenant-oppløsning: hver transport-instans er bundet til én
  * eksplisitt konto (accountEmail) - ingen implisitt cross-account fallback.
  */
+/**
+ * WP-K (D-471, JARVIS-056): hvor Google-klientens id/secret leses fra. Uten en konfigurert kilde (skript, tester) leses miljøet stille som før. api/worker kobler inn hvelv-først-leseren ved
+ * oppstart (`configureGoogleOAuthClientSource(createVaultFirstConfigReader({ vault }))`): dashbord-lagret/Infisical FØRST, miljøet som LOGGET-DEPRECATED fallback. En endret kilde nullstiller
+ * access-token-cachen (et token utvekslet med en annen klient skal aldri gjenbrukes) og Drive-sjekken under.
+ */
+let googleClientSource: ConfigReader | undefined;
+export function configureGoogleOAuthClientSource(reader: ConfigReader | undefined): void {
+  googleClientSource = reader;
+  googleDriveSnapshot = undefined;
+  resetGoogleAccessTokenCache();
+}
+async function readGoogleClientRef(ref: "JARVIS_GOOGLE_CLIENT_ID" | "JARVIS_GOOGLE_CLIENT_SECRET"): Promise<string | null> {
+  return googleClientSource ? googleClientSource(ref) : readEnvConfig(ref);
+}
+
 async function googleTokenExchange(refreshToken: string): Promise<RefreshedToken> {
-  const clientId = process.env["JARVIS_GOOGLE_CLIENT_ID"];
-  const clientSecret = process.env["JARVIS_GOOGLE_CLIENT_SECRET"];
+  // Review M3b: id og secret leses PARALLELT (hver med kort hvelvfrist i leseren) - to sekvensielle oppslag mot et hengt hvelv ga 10 s ventetid FØR selve token-forespørselen.
+  const [clientId, clientSecret] = await Promise.all([readGoogleClientRef("JARVIS_GOOGLE_CLIENT_ID"), readGoogleClientRef("JARVIS_GOOGLE_CLIENT_SECRET")]);
   if (!clientId || !clientSecret) throw new Error("google_oauth_client_not_configured");
   // HOST FIX #2: KUN LEST (aldri skrevet/eksponert) for å avgjøre om DENNE
   // klienten allerede er host-bevist Desktop-type - samme markør
@@ -961,9 +979,65 @@ export class GoogleDriveTransport implements ToolTransport {
  * logges/returneres/eksponeres her.
  */
 export function googleDriveCredentialsConfigured(): boolean {
+  // WP-K (JARVIS-056): etter `primeGoogleDriveCredentialCheck()` (api/worker, ved oppstart) gjelder hvelv-bevisst-målingen; uten den er dette den uendrede miljøsjekken.
+  if (googleDriveSnapshot !== undefined) return googleDriveSnapshot;
   return Boolean(
-    process.env["JARVIS_GOOGLE_CLIENT_ID"] && process.env["JARVIS_GOOGLE_CLIENT_SECRET"] && process.env["JARVIS_GOOGLE_TOKEN"]
+    readEnvConfig("JARVIS_GOOGLE_CLIENT_ID") && readEnvConfig("JARVIS_GOOGLE_CLIENT_SECRET") && readEnvConfig("JARVIS_GOOGLE_TOKEN")
   );
+}
+
+/** WP-K (JARVIS-056): sist målte Drive-konfig (hvelv-bevisst); `undefined` = ikke primet (da gjelder miljøsjekken over). */
+let googleDriveSnapshot: boolean | undefined;
+
+export interface PrimeDriveCheckOptions {
+  /** Antall målinger når hvelvet IKKE svarte (standard 7). Svarer hvelvet (selv «finnes ikke») er første måling endelig. */
+  attempts?: number;
+  /** Pause mellom målingene (ms, standard 5000: ca. 30 s totalt - Infisical er ofte tregere enn api ved en NAS-omstart). */
+  delayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (line: Record<string, string>) => void;
+}
+
+/**
+ * WP-K (D-471, JARVIS-056): Drive-verktøyene registreres kun når client id + secret + refresh-token finnes - og til nå ble det målt i miljøet alene, så dashbord-/Infisical-lagret Google-konfig ga
+ * et «delvis konfigurert»-system der token-utvekslingen kunne lese hvelvet men Drive-verktøyene aldri ble registrert. api/worker kaller denne ÉN gang ved oppstart FØR `firstWaveTools()` (den
+ * synkrone `driveTransportsIfConfigured()` er uendret og leser målingen). `readRefreshToken` er den vanlige secret-kjeden (`readSecretProvider.get`). Kaster aldri: en feil gir `false`.
+ *
+ * Review M3c: målingen er et engangsøyeblikksbilde. Etter en NAS-omstart kan Infisical være tregere enn api; med `.env`-verdiene fjernet (runbookens sluttilstand) ble Drive da stille utelatt til neste omstart.
+ * Derfor: når målingen gir «ikke konfigurert» OG hvelvet IKKE svarte (leserens `vaultState() === "error"`), måles det på nytt (`attempts` x `delayMs`) før svaret blir endelig, og en endelig «hoppet over fordi hvelvet
+ * var nede» logges tydelig (`drive_registration_skipped_vault_unavailable`). Når hvelvet svarer (selv «finnes ikke») eller verdiene finnes i miljøet er første måling endelig - ingen ekstra ventetid i dagens oppsett.
+ * (`depends_on` Infisical i compose ville stoppet api helt ved en Infisical-feil - bevisst ikke gjort.)
+ */
+export async function primeGoogleDriveCredentialCheck(readRefreshToken: ConfigReader, options: PrimeDriveCheckOptions = {}): Promise<boolean> {
+  const attempts = Math.max(1, Math.trunc(options.attempts ?? 7));
+  const delayMs = Math.max(0, Math.trunc(options.delayMs ?? 5_000));
+  const sleep = options.sleep ?? ((ms: number) => abortableSleep(ms)); // oppstartsvei: ingen ambient kallsignal, så dette er en vanlig sleep
+  const log = options.log ?? ((line: Record<string, string>) => console.warn(JSON.stringify(line)));
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    let configured: boolean;
+    try {
+      const [clientId, clientSecret, token] = await Promise.all([
+        readGoogleClientRef("JARVIS_GOOGLE_CLIENT_ID"), readGoogleClientRef("JARVIS_GOOGLE_CLIENT_SECRET"), readRefreshToken("JARVIS_GOOGLE_TOKEN")
+      ]);
+      configured = Boolean(clientId && clientSecret && token);
+    } catch {
+      configured = false;
+    }
+    googleDriveSnapshot = configured;
+    if (configured) return true;
+    const vaultDown = (googleClientSource as Partial<VaultFirstConfigReader> | undefined)?.vaultState?.() === "error";
+    if (!vaultDown) return false; // hvelvet svarte (eller finnes ikke): «ikke konfigurert» er endelig
+    if (attempt === attempts) {
+      log({
+        msg: "drive_registration_skipped_vault_unavailable", attempts: String(attempts),
+        action: "Drive-verktøyene er IKKE registrert: hvelvet var utilgjengelig ved oppstart og verdiene finnes ikke i miljøet. Start api og worker på nytt når Infisical er oppe."
+      });
+      return false;
+    }
+    log({ msg: "drive_registration_waiting_for_vault", attempt: String(attempt), of: String(attempts) });
+    await sleep(delayMs);
+  }
+  return false;
 }
 
 /**
@@ -1475,8 +1549,38 @@ export class GithubApiError extends Error {
   }
 }
 
+/**
+ * WP-AUTH2a (B-L3, N-2): `errors[].message` fra GitHubs valideringssvar (`{message: "Validation Failed", errors: [{resource, code, message}]}` - den dokumenterte formen for bl.a. duplikat-PR). KUN til å gjenkjenne duplikater
+ * i `create_pr` når kallet kommer fra klasse C-pipelinen i `enforce` (`create_branch` bruker fortsatt kun `message`, uendret); teksten er ubetrodd og vises aldri (feilmeldingen `message` er uendret).
+ * Lagres i et `WeakMap` ved siden av feilen, IKKE som et felt på `GithubApiError`: feilobjektet har da nøyaktig de samme egenskapene som på main (flagg AV og observe er atferdslikt main, N-2), og uten enforce-konteksten leses ikke
+ * engang kroppen for detaljer (se `githubFetchRaw`).
+ */
+const githubErrorDetails = new WeakMap<GithubApiError, readonly string[]>();
+
+/** `errors[].message` (inntil 5, 200 tegn hver) fra et GitHub-feilsvar; ellers tom liste. Aldri kast. */
+function githubErrorMessages(rawBody: string): string[] {
+  try {
+    const parsed = JSON.parse(rawBody) as { errors?: unknown };
+    if (!Array.isArray(parsed.errors)) return [];
+    const out: string[] = [];
+    for (const entry of parsed.errors) {
+      const text = typeof entry === "string" ? entry : entry !== null && typeof entry === "object" && typeof (entry as { message?: unknown }).message === "string" ? (entry as { message: string }).message : null;
+      if (text !== null && out.length < 5) out.push(text.slice(0, 200));
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** Er dette GitHubs «finnes allerede»-valideringsfeil (422)? Både den gamle formen (i `message`) og den dokumenterte (`errors[].message`) gjenkjennes. */
+function isGithubAlreadyExists(err: unknown): boolean {
+  return err instanceof GithubApiError && err.httpStatus === 422 && (/already exists/i.test(err.message) || (githubErrorDetails.get(err) ?? []).some((m) => /already exists/i.test(m)));
+}
+
+/** WP-K (D-471, JARVIS-018): venting mellom forsøk slutter når kallet avbrytes (gatewayens tidsavbrudd) - ingen sovende retry som våkner ETTER at utfallet er meldt ukjent. */
 function githubSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return abortableSleep(ms);
 }
 
 /** GitHub sin feilkonvolutt (`{message, documentation_url,...}`) - avkortet (200 tegn), aldri rå kropp/headere videre. */
@@ -1508,7 +1612,7 @@ function classifyGithubErrorBody(rawBody: string): string {
  * stedet av eligibilitetssjekken over). Ekte forbigående 5xx beholder
  * UENDRET kort inline-retry - det er ikke et rate-limit-anliggende.
  */
-async function githubFetchRaw(url: string, init: RequestInit, controller?: GithubRateLimitController): Promise<Response> {
+async function githubFetchRaw(url: string, init: RequestInit, controller?: GithubRateLimitController, captureErrorDetails = false): Promise<Response> {
   const mutation = (init.method ?? "GET") !== "GET";
   if (controller) {
     const eligibility = await controller.checkEligible(mutation);
@@ -1519,9 +1623,36 @@ async function githubFetchRaw(url: string, init: RequestInit, controller?: Githu
   const attemptAll = async (): Promise<Response> => {
     let lastError: GithubApiError | undefined;
     for (let attempt = 1; attempt <= GITHUB_MAX_ATTEMPTS; attempt++) {
+      // WP-K: aldri et nytt forsøk (heller ikke etter 429) når kallet er avbrutt - en POST som er satt i gang har et UKJENT utfall, og gatewayen har merket raden `unverified`.
+      throwIfAborted();
       const response = await guardedFetch(url, init);
       if (response.ok) {
-        if (controller) await controller.recordOutcome(mutation, response.status, response.headers, "");
+        if (controller) {
+          if (mutation) {
+            // WP-K (D-471, uavhengig review M-1, revisjon av transportene): leverandøren har svart 2xx - en mutasjon er AKSEPTERT. Rate-limit-bokføringen er en Postgres-skriving (`PgGithubRateLimitStore.recordSuccess`),
+            // altså hjelpetilstand som kan feile uavhengig av GitHub (tilkobling, tidsavbrudd, manglende tabell). Den må ALDRI gjøre en akseptert merge/sletting/dispatch/kommentar om til en kastet feil: raden ville endt
+            // `failed`, og et samme-nøkkel-replay ville sendt mutasjonen en gang til. Feilen logges (kun navn/kode, aldri meldingstekst) og svelges; neste vellykkede svar retter tilstanden.
+            try {
+              await controller.recordOutcome(mutation, response.status, response.headers, "");
+            } catch (err) {
+              let label = "unknown";
+              try {
+                const name = (err as { name?: unknown } | null | undefined)?.name;
+                if (typeof name === "string") label = name.slice(0, 40);
+              } catch { /* en kastende getter: bruk «unknown» - loggingen skal aldri selv kaste */ }
+              // Delta-2 review L-A: navnet alene sier lite (en pg-serverfeil heter «error», en nettverksfeil «Error»); en hvitelistet SQLSTATE-/errno-kode (store bokstaver, sifre, understrek) tas også med,
+              // aldri meldingstekst. Formen er uendret når feilen ikke har en slik kode.
+              let code: string | undefined;
+              try {
+                const raw = (err as { code?: unknown } | null | undefined)?.code;
+                if (typeof raw === "string" && /^[A-Z0-9_]{3,20}$/.test(raw)) code = raw;
+              } catch { /* en kastende getter: ingen kode */ }
+              console.error(JSON.stringify({ msg: "github_rate_limit_record_failed", status: response.status, error: label, ...(code ? { code } : {}) }));
+            }
+          } else {
+            await controller.recordOutcome(mutation, response.status, response.headers, "");
+          }
+        }
         return response;
       }
       const rawBody = await response.text().catch(() => "");
@@ -1532,6 +1663,8 @@ async function githubFetchRaw(url: string, init: RequestInit, controller?: Githu
         `github_api_error_${response.status}:${classifyGithubErrorBody(rawBody)}`, response.status, retryable,
         outcome && outcome.kind !== "OK" && outcome.kind !== "OTHER" ? outcome.kind : undefined
       );
+      // N-2: detaljene (`errors[].message`) leses KUN når kallet kommer fra klasse C-pipelinen i `enforce`; ellers (flagg AV, observe) er denne funksjonen og feilobjektet nøyaktig som på main.
+      if (captureErrorDetails) githubErrorDetails.set(lastError, githubErrorMessages(rawBody));
       if (!retryable || attempt === GITHUB_MAX_ATTEMPTS) break;
       const retryAfterHeader = response.headers.get("retry-after");
       const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : Number.NaN;
@@ -1603,14 +1736,14 @@ function toPullRequestSummary(pr: {
 /**
  * D-429: repo-oppløsning i trusted kode. Modellen (spesielt en liten lokal) sender ofte bare «jarvisbuild» eller utelater repo - da avvistes
  * kallet før det nådde GitHub, og jobben «svarte» med gjetting. Lese-handlingene faller nå til eierens konfigurerte repo
- * (`JARVIS_GITHUB_REPO`, ellers `tsworkflow/jarvisbuild`) når repo mangler, og et navn uten `eier/` får eierens eier. Et eksplisitt `eier/navn`
+ * (`JARVIS_GITHUB_REPO`, ellers `CANONICAL_GITHUB_REPO`, D-478/D-479) når repo mangler, og et navn uten `eier/` får eierens eier. Et eksplisitt `eier/navn`
  * brukes uendret, og alt går fortsatt gjennom `assertGithubRepoSlug`. Skrive-/kontrollhandlinger får aldri standardrepo ved manglende repo.
  */
 const GITHUB_DEFAULT_REPO_ACTIONS: ReadonlySet<string> = new Set([
   "get_branch", "get_commit", "get_pull_request", "list_branches", "list_pull_requests", "list_workflow_jobs", "list_workflow_runs", "read_repo_meta"
 ]);
 export function resolveGithubRepo(action: string, raw: JsonValue | undefined, configured: string | undefined = process.env["JARVIS_GITHUB_REPO"]): string {
-  const fallback = typeof configured === "string" && /^[^/\s]+\/[^/\s]+$/.test(configured.trim()) ? configured.trim() : "tsworkflow/jarvisbuild";
+  const fallback = parseGithubRepoSlug(configured) ?? CANONICAL_GITHUB_REPO;
   const value = typeof raw === "string" ? raw.trim() : "";
   if (value.length === 0) {
     if (GITHUB_DEFAULT_REPO_ACTIONS.has(action)) return fallback;
@@ -1624,12 +1757,14 @@ export class GithubTransport implements ToolTransport {
   /** D-97: `rateLimitController` er valgfri - UDEFINERT bevarer 100% av tidligere oppførsel (alle eksisterende kallesteder/tester som konstruerer `new GithubTransport()` uendret). Wired med en ekte kontroller kun i produksjon (`apps/api/src/main.ts`/`worker-main.ts`). */
   constructor(private readonly rateLimitController?: GithubRateLimitController) {}
 
-  async invoke(action: string, parameters: Record<string, JsonValue>, credential: string, _context?: ToolInvocationContext) {
+  async invoke(action: string, parameters: Record<string, JsonValue>, credential: string, context?: ToolInvocationContext) {
     const repo = assertGithubRepoSlug(resolveGithubRepo(action, parameters["repo"]));
     const base = `https://api.github.com/repos/${repo}`;
     const headers = githubHeaders(credential);
     const writeHeaders = githubHeaders(credential, { "content-type": "application/json" });
-    const githubFetch = (url: string, init: RequestInit = {}) => githubFetchRaw(url, init, this.rateLimitController);
+    // WP-AUTH2a (N-2): sann KUN når `ToolGateway` kjører klasse C-pipelinen i `enforce` for DETTE mutasjonskallet (betrodd kontekst, aldri fra `parameters`). Uten den (flagg AV og `observe`: utfallsnøytral) er `create_pr` atferdslik main.
+    const pipeline = context?.classCPipeline === "enforce";
+    const githubFetch = (url: string, init: RequestInit = {}) => githubFetchRaw(url, init, this.rateLimitController, pipeline);
 
     switch (action) {
       // --- LES (klasse A) -------------------------------------------------
@@ -1833,6 +1968,28 @@ export class GithubTransport implements ToolTransport {
           // SAMME repo/head/base - `base` filtreres server-side (GitHub sitt
           // eget `base`-spørreparameter), IKKE bare det første treffet for
           // riktig head. En generisk 422 (annen valideringsfeil) rekastes uendret.
+          //
+          // WP-AUTH2a (B-L3, N-2): KUN når kallet kommer fra klasse C-pipelinen i `enforce` (`context.classCPipeline`) avhenger treffet IKKE av ordlyden i feilmeldingen. GitHubs dokumenterte duplikatsvar er
+          // `message: "Validation Failed"` med detaljen i `errors[].message` («A pull request already exists for ...»), så et regex mot `message` alene traff aldri (IKKE VERIFISERT mot ekte GitHub uten nett).
+          // Ved HVER 422 på opprettelsen slås en åpen PR for samme head/base opp via liste-API-et: finnes den, er opprettelsen idempotent; ellers rekastes den opprinnelige feilen uendret (et mislykket oppslag
+          // på en 422 som IKKE gjenkjennes som «finnes allerede» skjuler aldri den opprinnelige feilen). head kan være kryss-fork-formen `eier:gren` (sendes uendret til GitHub), da brukes den som oppslagsform
+          // i stedet for `repoeier:gren`. UTEN enforce-konteksten (flagg AV, `observe` og alle kall utenfor pipelinen) gjelder grenen under, ORDRETT som på main (N-2: flagg AV og observe er atferdslikt main).
+          if (pipeline && err instanceof GithubApiError && err.httpStatus === 422) {
+            const lookup = async (): Promise<{ number: number; html_url: string } | undefined> => {
+              const owner = repo.split("/")[0];
+              const headParam = branch.includes(":") ? branch : `${owner}:${branch}`;
+              const existing = await githubFetch(`${base}/pulls?state=open&head=${encodeURIComponent(headParam)}&base=${encodeURIComponent(prBase)}`, { headers });
+              return ((await existing.json()) as Array<{ number: number; html_url: string }>)[0];
+            };
+            let match: { number: number; html_url: string } | undefined;
+            if (isGithubAlreadyExists(err)) {
+              match = await lookup();
+            } else {
+              try { match = await lookup(); } catch { match = undefined; }
+            }
+            if (match) return { external_id: String(match.number), data: { number: String(match.number), html_url: match.html_url, created: false } };
+            throw err;
+          }
           if (err instanceof GithubApiError && err.httpStatus === 422 && /already exists/i.test(err.message)) {
             const owner = repo.split("/")[0];
             const existing = await githubFetch(`${base}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&base=${encodeURIComponent(prBase)}`, { headers });
@@ -2050,7 +2207,7 @@ export class TelegramCommandPoller {
     this.timer = setInterval(() => void this.poll().catch((err) => {
       console.error(JSON.stringify({
         msg: "telegram_poll_tick_failed",
-        error: err instanceof Error ? err.message : String(err)
+        error: redactForLog(err instanceof Error ? err.message : String(err), 300)
       }));
     }), intervalMs);
     this.timer.unref();
@@ -2069,7 +2226,7 @@ export class TelegramCommandPoller {
           this.offsetLoaded = true;
         } catch (err) {
           // Uten kjent offset ville en restart levert gamle meldinger på nytt - heller ikke polle enn å spille av.
-          this.fail({ kind: "offset_load", detail: err instanceof Error ? err.message.slice(0, 120) : "unknown" });
+          this.fail({ kind: "offset_load", detail: err instanceof Error ? redactForLog(err.message, 120) : "unknown" });
           return;
         }
       }
@@ -2124,9 +2281,9 @@ export class TelegramCommandPoller {
           console.error(JSON.stringify({
             msg: "telegram_dispatch_failed",
             update_id: update.update_id,
-            error: err instanceof Error ? err.message : String(err)
+            error: redactForLog(err instanceof Error ? err.message : String(err), 300)
           }));
-          this.fail({ kind: "dispatch_failed", detail: err instanceof Error ? err.message.slice(0, 120) : "unknown" });
+          this.fail({ kind: "dispatch_failed", detail: err instanceof Error ? redactForLog(err.message, 120) : "unknown" });
         }
         await this.advanceOffset(update.update_id + 1);
       }
@@ -2142,7 +2299,7 @@ export class TelegramCommandPoller {
     try {
       await this.options.offsetStore.save(this.offset);
     } catch (err) {
-      this.fail({ kind: "offset_save", detail: err instanceof Error ? err.message.slice(0, 120) : "unknown" });
+      this.fail({ kind: "offset_save", detail: err instanceof Error ? redactForLog(err.message, 120) : "unknown" });
     }
   }
 
@@ -2851,8 +3008,10 @@ export class SpotifyTransport implements ToolTransport {
   private readonly cache: AccessTokenCache;
 
   constructor(options: SpotifyTransportOptions = {}) {
-    const clientId = options.clientId ?? (async () => process.env["JARVIS_SPOTIFY_CLIENT_ID"] || null);
-    const clientSecret = options.clientSecret ?? (async () => process.env["JARVIS_SPOTIFY_CLIENT_SECRET"] || null);
+    // WP-K (JARVIS-056): uten resolvere (api/worker gir dem alltid) faller klienten tilbake til miljøet - nå LOGGET som deprecated (én linje per ref, aldri verdien).
+    const envFallback = createVaultFirstConfigReader();
+    const clientId = options.clientId ?? (() => envFallback("JARVIS_SPOTIFY_CLIENT_ID"));
+    const clientSecret = options.clientSecret ?? (() => envFallback("JARVIS_SPOTIFY_CLIENT_SECRET"));
     this.cache = new AccessTokenCache(spotifyRefreshExchange(clientId, clientSecret), { label: "spotify", ...(options.persist ? { persist: options.persist } : {}) });
   }
 

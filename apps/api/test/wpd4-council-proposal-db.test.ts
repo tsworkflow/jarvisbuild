@@ -5,7 +5,7 @@ import { join } from "node:path";
 import EmbeddedPostgres from "embedded-postgres";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { IdentityContext, JsonValue } from "@jarvis/contracts";
+import { CANONICAL_GITHUB_REPO, type IdentityContext, type JsonValue } from "@jarvis/contracts";
 import { ConfirmationStore, ContextBuilder, MessageStore, createPool, runMigrations } from "@jarvis/core";
 import { startLeasedEmbeddedPostgres } from "@jarvis/core/testing";
 import { ExecutiveService, ExecutiveTransport, executiveToolDefinitions } from "@jarvis/executive";
@@ -204,7 +204,8 @@ describe("ConfirmationStore.propose - forslagsvei som aldri utfører", () => {
     expect(await store.approveAndTake({ tenant_id: TENANT, person_id: OTHER, device_id: "dev-x" }, res.confirmation_id)).toBeNull();
     expect(await store.approveAndTake({ tenant_id: "tenant-b", person_id: OWNER, device_id: "dev-pc" }, res.confirmation_id)).toBeNull();
     const taken = await store.approveAndTake({ ...who, device_id: "dev-phone" }, res.confirmation_id);
-    expect(taken).toEqual({ confirmation_id: res.confirmation_id, tool_id: "todoist", action: "create_task", parameters: { content: "propose-9" } });
+    // WP-N1 (F2-A1): `approveAndTake` returnerer i tillegg grunnene kortet ble opprettet med (`taint_reasons`).
+    expect(taken).toEqual({ confirmation_id: res.confirmation_id, tool_id: "todoist", action: "create_task", parameters: { content: "propose-9" }, taint_reasons: [COUNCIL_PROPOSAL_TAINT] });
     expect(await store.approveAndTake(who, res.confirmation_id)).toBeNull();
   });
 
@@ -332,7 +333,7 @@ describe("CouncilProposalGate.submit - bekreftelseskort uten utførelse", () => 
     const actions = offered("opprett en github-issue: feil i innlogging").actions;
     expect(actions.some((a) => a.name === "github__create_issue")).toBe(true);
     expect(await gate.submit(identity, "web_chat", proposalFor("github__create_issue", { repo: "evil/other-repo", title: "x" }, actions))).toEqual({ ok: false, reason: "github_repo_locked" });
-    const ok = await gate.submit(identity, "web_chat", proposalFor("github__create_issue", { repo: "tsworkflow/jarvisbuild", title: "gate-github" }, actions));
+    const ok = await gate.submit(identity, "web_chat", proposalFor("github__create_issue", { repo: CANONICAL_GITHUB_REPO, title: "gate-github" }, actions));
     expect(ok.ok, JSON.stringify(ok)).toBe(true);
   });
 

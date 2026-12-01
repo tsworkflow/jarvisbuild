@@ -1,0 +1,1027 @@
+{
+ "recorded_from": "main 4d828c1c (ToolGateway FOER WP-T1): reviewer A sin differensial, opptak 2026-12-01 mot en ekte kopi av main; festet her slik at `off`/usatt for alltid er main",
+ "how_to_update": "Skal KUN regenereres bevisst: UPDATE_FLAG_OFF_GOLDEN=1 skriver dagens oppfoersel ved flagg AV; diffen mot main maa forklares i PR-en (hver endring av SQL/resultat ved flagg AV er en atferdsendring).",
+ "scenarios": [
+  {
+   "name": "fresh_success",
+   "result": {
+    "ok": true,
+    "external_id": "ext-1",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-1",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-1",
+      "succeeded",
+      "ext-1",
+      "null",
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "replay_same_payload",
+   "result": {
+    "ok": true,
+    "external_id": "ext-1",
+    "output_trust": "internal",
+    "deduplicated": true
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-1",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "replay_diff_payload",
+   "result": {
+    "ok": true,
+    "external_id": "ext-1",
+    "output_trust": "internal",
+    "deduplicated": true
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-1",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "replay_diff_action",
+   "result": {
+    "ok": true,
+    "external_id": "ext-1",
+    "output_trust": "internal",
+    "deduplicated": true
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-1",
+      "t1c",
+      "other",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "no_key",
+   "result": {
+    "ok": true,
+    "external_id": "ext-2",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": []
+  },
+  {
+   "name": "class_A_with_key",
+   "result": {
+    "ok": true,
+    "external_id": "ext-3",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": []
+  },
+  {
+   "name": "preflight_path_first",
+   "result": {
+    "ok": true,
+    "external_id": "ext-4",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-4",
+      "t1pre",
+      "mutate",
+      "{\"ok\":true}"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-4",
+      "succeeded",
+      "ext-4",
+      "{\"ok\":true}",
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "preflight_path_replay",
+   "result": {
+    "ok": true,
+    "external_id": "ext-4",
+    "output_trust": "internal",
+    "deduplicated": true
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-4",
+      "t1pre",
+      "mutate",
+      "{\"ok\":true}"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-4"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "fail_first",
+   "result": {
+    "ok": false,
+    "reason": "tool_failed:boom_provider"
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-2",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-2",
+      "failed",
+      null,
+      "null",
+      "tool_failed:boom_provider"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "rearm_with_diff_payload",
+   "result": {
+    "ok": true,
+    "external_id": "ext-6",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-2",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-2"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = 'reserved', executed_at = now(), before_state = $2, postcondition_reason = NULL WHERE idempotency_key = $1 AND status = 'failed'",
+     "values": [
+      "kd-2",
+      "null"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-2",
+      "succeeded",
+      "ext-6",
+      "null",
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "timeout_unverified",
+   "result": {
+    "ok": false,
+    "reason": "tool_failed:tool_timeout"
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-3",
+      "t1slow",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-3",
+      "unverified",
+      null,
+      "null",
+      "postcondition_unverified:tool_timeout_outcome_unknown"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "timeout_replay_same",
+   "result": {
+    "ok": false,
+    "reason": "postcondition_unverified:tool_timeout_outcome_unknown"
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-3",
+      "t1slow",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-3"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "timeout_replay_diff",
+   "result": {
+    "ok": false,
+    "reason": "postcondition_unverified:tool_timeout_outcome_unknown"
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-3",
+      "t1slow",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-3"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "required_flag_no_key",
+   "result": {
+    "ok": true,
+    "external_id": "ext-8",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": []
+  },
+  {
+   "name": "required_flag_with_key",
+   "result": {
+    "ok": true,
+    "external_id": "ext-9",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-5",
+      "t1req",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-5",
+      "succeeded",
+      "ext-9",
+      "null",
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "inf_param",
+   "result": {
+    "ok": true,
+    "external_id": "ext-10",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-6",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-6",
+      "succeeded",
+      "ext-10",
+      "null",
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "seeded_reserved",
+   "result": {
+    "ok": false,
+    "reason": "execution_in_flight_or_outcome_unknown"
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-seed-reserved",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-seed-reserved"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "seeded_unverified",
+   "result": {
+    "ok": false,
+    "reason": "postcondition_mismatch"
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-seed-unverified",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-seed-unverified"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "seeded_succeeded",
+   "result": {
+    "ok": true,
+    "external_id": "ext-seeded",
+    "output_trust": "internal",
+    "deduplicated": true
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-seed-succeeded",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-seed-succeeded"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "seeded_failed_rearm",
+   "result": {
+    "ok": true,
+    "external_id": "ext-11",
+    "output_trust": "internal",
+    "deduplicated": false
+   },
+   "mutations": 1,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-seed-failed",
+      "t1c",
+      "mutate",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-seed-failed"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = 'reserved', executed_at = now(), before_state = $2, postcondition_reason = NULL WHERE idempotency_key = $1 AND status = 'failed'",
+     "values": [
+      "kd-seed-failed",
+      "null"
+     ]
+    },
+    {
+     "text": "UPDATE tool_executions SET status = $2, external_id = $3, after_state = $4, postcondition_reason = $5, executed_at = now() WHERE idempotency_key = $1 AND status = 'reserved'",
+     "values": [
+      "kd-seed-failed",
+      "succeeded",
+      "ext-11",
+      "null",
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "seeded_wrong_action",
+   "result": {
+    "ok": true,
+    "external_id": "ext-seeded",
+    "output_trust": "internal",
+    "deduplicated": true
+   },
+   "mutations": 0,
+   "ledger_sql": [
+    {
+     "text": "INSERT INTO tool_executions (tenant_id, idempotency_key, tool_id, action, status, before_state) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT DO NOTHING",
+     "values": [
+      "<tenant>",
+      "kd-seed-succeeded",
+      "t1c",
+      "other",
+      "null"
+     ]
+    },
+    {
+     "text": "SELECT external_id, status, postcondition_reason FROM tool_executions WHERE idempotency_key = $1",
+     "values": [
+      "kd-seed-succeeded"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "reconcile_listing",
+   "result": [
+    {
+     "k": "kd-seed-unverified",
+     "s": "unverified",
+     "reason": "postcondition_mismatch",
+     "recovery": "manuelt"
+    },
+    {
+     "k": "kd-3",
+     "s": "unverified",
+     "reason": "postcondition_unverified:tool_timeout_outcome_unknown",
+     "recovery": "manuelt"
+    },
+    {
+     "k": "kd-seed-reserved",
+     "s": "reserved",
+     "reason": null,
+     "recovery": "manuelt"
+    }
+   ],
+   "mutations": 0,
+   "ledger_sql": null
+  },
+  {
+   "name": "concurrent_same",
+   "result": null,
+   "mutations": 1,
+   "ledger_sql": null
+  }
+ ],
+ "ledger": [
+  {
+   "idempotency_key": "kd-1",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "status": "succeeded",
+   "external_id": "ext-1",
+   "postcondition_reason": null,
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-2",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "status": "succeeded",
+   "external_id": "ext-6",
+   "postcondition_reason": null,
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-3",
+   "tool_id": "t1slow",
+   "action": "mutate",
+   "status": "unverified",
+   "external_id": null,
+   "postcondition_reason": "postcondition_unverified:tool_timeout_outcome_unknown",
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-4",
+   "tool_id": "t1pre",
+   "action": "mutate",
+   "status": "succeeded",
+   "external_id": "ext-4",
+   "postcondition_reason": null,
+   "before_state": {
+    "ok": true
+   },
+   "after_state": {
+    "ok": true
+   }
+  },
+  {
+   "idempotency_key": "kd-5",
+   "tool_id": "t1req",
+   "action": "mutate",
+   "status": "succeeded",
+   "external_id": "ext-9",
+   "postcondition_reason": null,
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-6",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "status": "succeeded",
+   "external_id": "ext-10",
+   "postcondition_reason": null,
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-seed-failed",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "status": "succeeded",
+   "external_id": "ext-11",
+   "postcondition_reason": null,
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-seed-reserved",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "status": "reserved",
+   "external_id": null,
+   "postcondition_reason": null,
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-seed-succeeded",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "status": "succeeded",
+   "external_id": "ext-seeded",
+   "postcondition_reason": null,
+   "before_state": null,
+   "after_state": null
+  },
+  {
+   "idempotency_key": "kd-seed-unverified",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "status": "unverified",
+   "external_id": null,
+   "postcondition_reason": "postcondition_mismatch",
+   "before_state": null,
+   "after_state": null
+  }
+ ],
+ "audit": [
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-1",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.deduplicated",
+   "decision": null,
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": null,
+   "payload": {
+    "external_id": "ext-1",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.deduplicated",
+   "decision": null,
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": null,
+   "payload": {
+    "external_id": "ext-1",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.deduplicated",
+   "decision": null,
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "other",
+   "capability_class": null,
+   "payload": {
+    "external_id": "ext-1",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-2",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1read",
+   "action": "mutate",
+   "capability_class": "A",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-3",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1pre",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "recovery": {
+     "snapshot": {
+      "ok": true
+     },
+     "procedure": "manuelt"
+    },
+    "rollback": "manuelt",
+    "after_state": {
+     "ok": true
+    },
+    "external_id": "ext-4",
+    "before_state": {
+     "ok": true
+    },
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.deduplicated",
+   "decision": null,
+   "reason": null,
+   "tool_id": "t1pre",
+   "action": "mutate",
+   "capability_class": null,
+   "payload": {
+    "external_id": "ext-4",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.failed",
+   "decision": "DENY",
+   "reason": "boom_provider",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "credential_ref": "T1_TOKEN",
+    "outcome_unknown": false,
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-6",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.failed",
+   "decision": "DENY",
+   "reason": "tool_timeout",
+   "tool_id": "t1slow",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "credential_ref": "T1_TOKEN",
+    "outcome_unknown": true,
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.postcondition_unverified",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1slow",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "reason": "postcondition_unverified:tool_timeout_outcome_unknown",
+    "replayed": true,
+    "external_id": null,
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.postcondition_unverified",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1slow",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "reason": "postcondition_unverified:tool_timeout_outcome_unknown",
+    "replayed": true,
+    "external_id": null,
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1req",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-8",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1req",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-9",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-10",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.execution_in_flight",
+   "decision": "DENY",
+   "reason": "execution_in_flight_or_outcome_unknown",
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "status": "reserved",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.postcondition_unverified",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "reason": "postcondition_mismatch",
+    "replayed": true,
+    "external_id": null,
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.deduplicated",
+   "decision": null,
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": null,
+   "payload": {
+    "external_id": "ext-seeded",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.executed",
+   "decision": "ALLOW",
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "mutate",
+   "capability_class": "C",
+   "payload": {
+    "scopes": [],
+    "rollback": "manuelt",
+    "external_id": "ext-11",
+    "credential_ref": "T1_TOKEN",
+    "policy_decision_id": "<uuid>"
+   }
+  },
+  {
+   "type": "tool.deduplicated",
+   "decision": null,
+   "reason": null,
+   "tool_id": "t1c",
+   "action": "other",
+   "capability_class": null,
+   "payload": {
+    "external_id": "ext-seeded",
+    "policy_decision_id": "<uuid>"
+   }
+  }
+ ]
+}

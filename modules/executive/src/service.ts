@@ -1,8 +1,11 @@
 import type { SloReport } from "./slo/index.ts";
 import { composeSloReport, SLO_CATALOG } from "./slo/index.ts";
-import { composeEvolutionReport, type EvolutionReport } from "./evolution/index.ts";
+import { composeEvolutionReport, type EvolutionDecisionInput, type EvolutionDecisionRecorder, type EvolutionDecisionResult, type EvolutionReport } from "./evolution/index.ts";
 import { composeAiMeshReport, type AiMeshReport } from "./ai-mesh/index.ts";
-import { composeControlCenterOverview, explainControlCenterNo, type ControlCenterOverview, type ControlCenterRegistry, type ControlCenterReport } from "./control-center/index.ts";
+import {
+  composeControlCenterOverview, explainControlCenterNo,
+  type ControlCenterBuildOptions, type ControlCenterId, type ControlCenterOverview, type ControlCenterRegistry, type ControlCenterReport, type GoldenSuiteControl, type GoldenSuiteRunResult
+} from "./control-center/index.ts";
 import {
   composeValueReport, deriveChangeFreeze, describeValueLoops, evaluateBuilderLoopReadiness, proposeOpsActions,
   type ValueMeasurementSource, type ValueMeasurement, type ValueReport, type ValueRuntimeFacts, type ValueWindows
@@ -17,7 +20,8 @@ import type {
   SituationAutonomyPolicy,
   SituationNotificationPolicy
 } from "@jarvis/situations";
-import { listConnectorStatus, type ConnectorAuthInfo, type ToolGateway, type ToolResult } from "@jarvis/tool-gateway";
+import { financeWithheldMarker, isCloudWithheldAttentionDomain, listConnectorStatus, ownerStepUpDenial, withholdFinanceFromCurrentModel, type ConnectorAuthInfo, type FinanceWithheldMarker, type ToolGateway, type ToolResult } from "@jarvis/tool-gateway";
+import { shapeAutonomyPoliciesForCloud, shapeOwnerControlForCloud, shapePausedDomainsForCloud } from "./finance-withheld.ts";
 import { rankAttentionQueue } from "./ranking.ts";
 import type {
   AttentionItem, AttentionItemDetail, CapabilityStatus, ConnectorStatusReport, ControlSurfaceStatus, DelegationBoard
@@ -112,6 +116,17 @@ export interface ExecutiveServiceOptions {
    */
   controlCenters?: ControlCenterRegistry;
   /**
+   * Gjennomgang M2: er modellen som betjener kallet en LOKAL modell? Lokale modeller får se finansdata (D-378 punkt 2: kun skyen er utestengt); alt annet - sky, ukjent leverandør - regnes som sky (fail-closed).
+   * Utelatt = ingen modell regnes som lokal, så ethvert kall fra en modell holder finans tilbake. I drift: leverandørregisterets `locality` (`servedByCloudModel`, `apps/api/src/cloud-tool-screen.ts`).
+   */
+  servedLocally?: (model: { provider: string; model: string }) => boolean;
+  /**
+   * WP-N1 (review B, F-B1): hold nøstede finansavlesninger (`get_control_surface_status`/`get_delegation_board` -> `finance.get_kill_switch`) tilbake fra skymodeller. `ToolGateway`-utførelseslåsen ser dem ikke (nøstede kall bærer
+   * ingen `servingModel`), så holdes de tilbake HER, med samme lokalitetsregel som resten av klassen (`isCloudServed`: sky og alt ukjent nektes; lokal modell og siden/ruten uten modell får svaret). Settes kun når begrenset-vakten
+   * (WP-N1-flagget) er på i `apps/api`; utelatt = identisk med før N1.
+   */
+  withholdFinanceFromCloud?: boolean;
+  /**
    * WP-H0 (JARVIS-087): avbryt en bakgrunnsjobb/agent fra kontrollsenteret. Den EKSISTERENDE kanselleringsveien (`TaskService.cancel`: klasse B-policy, `requestCancel`, revisjon `task.cancelled`) injiseres fra
    * `apps/api`; executive-laget har ingen egen kanselleringslogikk. Uten denne avvises handlingen (`executive_tasks_not_configured`).
    */
@@ -128,13 +143,35 @@ export interface ExecutiveServiceOptions {
    * `producers_interval_ms` kommer fra kjøretidskonfig; `mode` er den delte infra-modusen (NORMAL/DEGRADED/PAUSED). Uten `infra` er hendelser og endringer `not_measured` (aldri 0).
    */
   infra?: { source: InfraStatusSource; producers_enabled: boolean; producer_names: readonly string[]; producers_interval_ms: number; mode?: () => Promise<string | null> };
+  /**
+   * WP-H2: golden-suite-kjøreren (injisert fra `apps/api`; kun med `JARVIS_CONTROL_GOLDEN_SUITE=on`). Deterministisk og lesende: ingen modell, ingen database, ingen skriving. Uten kjører avvises `run_golden_suite`.
+   */
+  goldenSuite?: GoldenSuiteControl;
+  /**
+   * WP-H2 (gjennomgang L1): skriver en revisjonsrad (append-only `audit_events`) som er COMMITTET før en autonomi-binding slettes (`revokeAutonomyBinding`). Injisert fra `apps/api` (`withTenantTransaction` + `writeAudit`);
+   * executive-pakken har ingen databasetilgang selv. Utelatt eller kastende = tilbakekallet avvises (fail-closed).
+   */
+  autonomyAudit?: (identity: IdentityContext, entry: { type: string; tool_id: string; action: string; payload: Record<string, unknown> }) => Promise<void>;
+  /**
+   * WP-B3 (D-475, EV-23): skriveren som REGISTRERER eierens avgjørelse om et endringsforslag (godkjenn/avvis/utsett) i revisjonssporet - uten virkning (selvendring er frosset, D-397). Injisert fra `apps/api` KUN med
+   * `JARVIS_CONTROL_EVOLUTION_APPROVAL=on` (executive-pakken har ingen databasetilgang). Utelatt = `recordEvolutionDecision` avvises lukket (`evolution_decisions_not_configured`).
+   */
+  evolutionDecisions?: EvolutionDecisionRecorder;
+  /**
+   * WP-H2: lat binding. Konstruktøren legger seg selv i holderen, slik at kontrollsentrene (som bygges FØR tjenesten i `main.ts`) kan lese `getValueReport`/`getInfraStatus` når en forespørsel kommer -
+   * uten at tjenesten må konstrueres tidligere eller flyttes ut av `additionalTools`-listen (komposisjonsroten er låst av `executive-wiring.test.ts`).
+   */
+  holder?: { service?: ExecutiveService };
 }
 
 export class ExecutiveService {
   constructor(
     private readonly gateway: ToolGateway,
     private readonly options: ExecutiveServiceOptions = {}
-  ) {}
+  ) {
+    // WP-H2: lat binding - se `ExecutiveServiceOptions.holder`.
+    if (options.holder !== undefined) options.holder.service = this;
+  }
 
   /**
    * Henter (via `situations.get_queue`, ALDRI en egen spørring) + pause-/
@@ -148,14 +185,20 @@ export class ExecutiveService {
    */
   private async rankedQueueWithSource(
     identity: IdentityContext,
-    filter: AttentionQueueFilter = {}
-  ): Promise<{ items: AttentionItem[]; situationsById: Map<string, Situation> }> {
-    const [situations, pauseState, autonomyPolicies, notificationPolicy] = await Promise.all([
+    filter: AttentionQueueFilter = {},
+    options: { withholdFinance?: boolean } = {}
+  ): Promise<{ items: AttentionItem[]; situationsById: Map<string, Situation>; financeSituationIds: Set<string> }> {
+    const [allSituations, pauseState, autonomyPolicies, notificationPolicy] = await Promise.all([
       requireData<Situation[]>(this.gateway, identity, "situations", "get_queue", filter.domain ? { domain: filter.domain } : {}),
       requireData<{ paused: string[] }>(this.gateway, identity, "situations", "get_pause_state"),
       requireData<SituationAutonomyPolicy[]>(this.gateway, identity, "situations", "list_autonomy_policies"),
       requireData<SituationNotificationPolicy | null>(this.gateway, identity, "situations", "get_notification_policy")
     ]);
+    // WP-N1b (K2): situasjoner i det finansavledede `spend`-domenet (begrunnelsen er løkkens tekst: beløp, leverandør, AI-kost) holdes ute FØR rangeringen - så heller ikke plassering (`rank`) eller antall røper dem.
+    // FIX-2 (fiks-runde 1): også `infra`-domenet (hendelsestitler fra produsentene navngir finanskoblinger/-jobber og kan ikke bevises ufarlige strukturelt): `isCloudWithheldAttentionDomain` = `spend` + `infra`.
+    const withholdFinance = options.withholdFinance === true;
+    const financeSituationIds = new Set(withholdFinance ? allSituations.filter((s) => isCloudWithheldAttentionDomain(s.domain)).map((s) => s.situation_id) : []);
+    const situations = withholdFinance ? allSituations.filter((s) => !financeSituationIds.has(s.situation_id)) : allSituations;
     const pausedDomains = new Set(pauseState.paused);
     const autonomyBoundDomains = new Set(autonomyPolicies.map((p) => p.domain));
     const autonomyEnabledDomains = new Set(autonomyPolicies.filter((p) => p.enabled).map((p) => p.domain));
@@ -166,11 +209,12 @@ export class ExecutiveService {
       autonomyBoundDomains,
       autonomyEnabledDomains
     });
-    return { items, situationsById: new Map(situations.map((s) => [s.situation_id, s])) };
+    return { items, situationsById: new Map(situations.map((s) => [s.situation_id, s])), financeSituationIds };
   }
 
-  async getAttentionQueue(identity: IdentityContext, filter: AttentionQueueFilter = {}): Promise<AttentionItem[]> {
-    return (await this.rankedQueueWithSource(identity, filter)).items;
+  /** `options.withholdFinance` (WP-N1b): uten situasjoner i det finansavledede domenet. Utelatt = som før. */
+  async getAttentionQueue(identity: IdentityContext, filter: AttentionQueueFilter = {}, options: { withholdFinance?: boolean } = {}): Promise<AttentionItem[]> {
+    return (await this.rankedQueueWithSource(identity, filter, options)).items;
   }
 
   /**
@@ -178,8 +222,12 @@ export class ExecutiveService {
    * rangerte posten er allerede fullt forklart (`explanation`/
    * `recommended_next_action`), pluss selve kilde-`Situation`-raden.
    */
-  async getAttentionItem(identity: IdentityContext, situationId: string): Promise<AttentionItemDetail | null> {
-    const { items, situationsById } = await this.rankedQueueWithSource(identity);
+  getAttentionItem(identity: IdentityContext, situationId: string): Promise<AttentionItemDetail | null>;
+  /** WP-N1b (K2): med `withholdFinance` svarer en finansavledet situasjon med KUN det nøytrale merket (aldri begrunnelse, id eller felt); alt annet som før. */
+  getAttentionItem(identity: IdentityContext, situationId: string, options: { withholdFinance?: boolean }): Promise<AttentionItemDetail | FinanceWithheldMarker | null>;
+  async getAttentionItem(identity: IdentityContext, situationId: string, options: { withholdFinance?: boolean } = {}): Promise<AttentionItemDetail | FinanceWithheldMarker | null> {
+    const { items, situationsById, financeSituationIds } = await this.rankedQueueWithSource(identity, {}, options);
+    if (financeSituationIds.has(situationId)) return financeWithheldMarker();
     const item = items.find((i) => i.situation_id === situationId);
     const situation = situationsById.get(situationId);
     if (!item || !situation) return null;
@@ -194,6 +242,80 @@ export class ExecutiveService {
   /** Rent gjennomslag til `situations.unpause_domain`. */
   async resumeDomain(identity: IdentityContext, domain: string): Promise<ToolResult> {
     return this.gateway.execute({ identity, tool_id: "situations", action: "unpause_domain", parameters: { domain } });
+  }
+
+  /**
+   * WP-H2: tilbakekall av eierens autonomi-bindinger (D-160, `situation_autonomy_policies`) for ÉTT domene. Slettingen er et gjennomslag til `situations.clear_autonomy_policy` med den UENDREDE identiteten (D-68): motoren
+   * velger rommet fra identiteten (kun kallerens eget minnerom), og dens EGEN sovereign-eier-port (`assertAutonomyAuthority`) gjelder i tillegg til policyen. Ingen egen slettelogikk her.
+   *
+   * WP-G4b fiks-runde 1 (FIX-2/2b, Q-G4-15): dette er et DOMENEBREDT tilbakekall: `clear_autonomy_policy` uten skop fjerner ALLE bindingsrader i (tenant, rom, domene) - den domenebrede OG alle regel-/kategoribindinger - i
+   * samme transaksjon under domenelåsen. Etterpå kan ingen binding i domenet utføre noe før eieren eksplisitt har gitt en ny. FØR-BILDET omfatter derfor ALLE radene i domenet: den domenebrede som `before` (uendret form) og hver
+   * regel-/kategoribinding som et element i `before_scoped` (med `scope_key`).
+   *
+   * Gjennomgang L1: SLETTINGEN KAN IKKE ANGRES (parametrene til bindingene lagres ellers ingen steder), så FØR DELETE leses bindingene (`situations.list_autonomy_policies`, kallerens eget rom) og en
+   * revisjonsrad med FØR-BILDET (domene, verktøy, handling, aktiv/av, parametre, hvem som satte den) skrives og COMMITTES (`autonomyAudit`, injisert fra apps/api: `writeAudit` i egen transaksjon). FAIL-CLOSED i alle
+   * tre ledd: kan bindingene ikke leses, kan revisjonsraden ikke skrives, eller mangler `autonomyAudit`, utføres INGEN sletting. Mangler bindinger (`existed: false`) skrives raden likevel (forsøket er revisjonsverdig) og
+   * slettingen er idempotent (`removed: false`). Kjent begrensning: legger eieren selv til en NY smal binding i millisekundene mellom lesingen og slettingen, fjernes den også (trygg retning) men står ikke i før-bildet;
+   * svarets `removed_scopes` (fra motoren) viser nøyaktig hva som ble fjernet.
+   */
+  async revokeAutonomyBinding(identity: IdentityContext, domain: string): Promise<ToolResult> {
+    const audit = this.options.autonomyAudit;
+    if (audit === undefined) return { ok: false, reason: "autonomy_audit_not_configured" };
+    const listed = await this.gateway.execute({ identity, tool_id: "situations", action: "list_autonomy_policies", parameters: {} });
+    if (!listed.ok) return { ok: false, reason: `before_image_unreadable:${listed.reason.slice(0, 60)}` };
+    if (!Array.isArray(listed.data)) return { ok: false, reason: "before_image_unreadable:unexpected_shape" };
+    // Alle radene i domenet (kallerens eget rom: `list_autonomy_policies` leser kun der). Eldre svar uten `scope_key` er domenebrede.
+    const domainRows = (listed.data as unknown[]).filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null && (r as { domain?: unknown }).domain === domain);
+    const image = (r: Record<string, unknown>) => ({
+      domain, tool_id: String(r["tool_id"] ?? ""), action: String(r["action"] ?? ""), enabled: r["enabled"] === true,
+      parameters: (r["parameters"] ?? null) as JsonValue, actor_person_id: r["actor_person_id"] === undefined || r["actor_person_id"] === null ? null : String(r["actor_person_id"]),
+      updated_at: r["updated_at"] === undefined || r["updated_at"] === null ? null : String(r["updated_at"])
+    });
+    const scopeOf = (r: Record<string, unknown>): string => (typeof r["scope_key"] === "string" ? r["scope_key"] : "*");
+    const broad = domainRows.find((r) => scopeOf(r) === "*");
+    const before = broad === undefined ? null : image(broad);
+    const beforeScoped = domainRows.filter((r) => scopeOf(r) !== "*").sort((a, b) => scopeOf(a).localeCompare(scopeOf(b), "en")).map((r) => ({ scope_key: scopeOf(r), ...image(r) }));
+    try {
+      await audit(identity, {
+        type: "autonomy_binding.revoke_requested", tool_id: "executive", action: "revoke_autonomy_binding",
+        payload: {
+          domain, memory_space: identity.memory_space_id, existed: before !== null || beforeScoped.length > 0, before, before_scoped: beforeScoped,
+          recovery: before === null && beforeScoped.length === 0
+            ? "ingen binding å gjenopprette"
+            : "set_autonomy_policy med verdiene i `before` (domenebredt: domene, tool_id, action, enabled, parameters) og for hvert element i `before_scoped` de samme verdiene med `rule` (scope_key `rule:<regel>`) eller `category` (scope_key `category:<kategori>`)"
+        }
+      });
+    } catch {
+      return { ok: false, reason: "autonomy_audit_write_failed" };
+    }
+    return this.gateway.execute({ identity, tool_id: "situations", action: "clear_autonomy_policy", parameters: { domain } });
+  }
+
+  /**
+   * WP-B3 (D-475, EV-23): REGISTRER eierens avgjørelse om ett endringsforslag. Ren videresending til den injiserte skriveren - ingen egen logikk her, og INGEN virkning: ingenting utføres, godkjennes i endringsregisteret eller
+   * aktiveres (selvendring er frosset, D-397; `activation_decision` er alltid false). Fail-closed: uten skriver (flagget AV) skjer ingenting, og et avslag fra skriveren (ukjent/ikke åpent forslag, utdatert versjon, E3-godkjenning,
+   * ugyldig input, skrivefeil) forplanter seg som en feil med en FAST kode - aldri tekst fra data. Eier + signert enhetsøkt + step-up håndheves FØR dette kalles (`parameterAuthorizer`/`step_up_required`).
+   */
+  async recordEvolutionDecision(identity: IdentityContext, input: EvolutionDecisionInput): Promise<EvolutionDecisionResult> {
+    // DYBDEFORSVAR (samme regler som verktøyets `parameterAuthorizer` + `step_up_required`, håndhevet også HER så metoden aldri er svakere enn flaten rundt den): eier OG signert enhetsøkt (fail-closed uten register),
+    // og step-up (signert enhet fra en eier-kanal). Avslaget er en fast kode - aldri tekst fra data.
+    const gate = this.authorizeControlCenterRead(identity);
+    if (!gate.allowed) throw new Error(gate.reason);
+    const stepUp = ownerStepUpDenial(identity);
+    if (stepUp !== undefined) throw new Error(stepUp);
+    const recorder = this.options.evolutionDecisions;
+    if (recorder === undefined) throw new Error("evolution_decisions_not_configured");
+    return recorder.record(identity, input);
+  }
+
+  /**
+   * WP-H2: golden-suite-knappen - kjører den deterministiske suiten via den injiserte kjøreren (ingen modell, ingen database, ingen skriving). Uten kjører (flagget AV) finnes ikke handlingen; dette er en ekstra
+   * lukket dør hvis verktøyet likevel skulle bli registrert uten kjører.
+   */
+  async runGoldenSuite(): Promise<GoldenSuiteRunResult> {
+    const suite = this.options.goldenSuite;
+    if (suite === undefined) throw new Error("golden_suite_not_configured");
+    return suite.run();
   }
 
   /** Rent gjennomslag til `situations.get_pause_state`. */
@@ -317,12 +439,24 @@ export class ExecutiveService {
    * ALDRI `KillSwitch`/`OwnerControls`/`DomainPauseRegistry` direkte, og
    * fabrikkerer/eskalerer ALDRI identiteten den fikk fra kalleren.
    */
-  async getControlSurfaceStatus(identity: IdentityContext): Promise<ControlSurfaceStatus> {
+  async getControlSurfaceStatus(identity: IdentityContext, options: { withholdFinance?: boolean } = {}): Promise<ControlSurfaceStatus> {
+    // WP-N1 (review B, F-B1): nøstet finansavlesning - ToolGateway-låsen så den ikke (ingen servingModel på nøstede kall), så den hoppes over HER for en skymodell (kallet gjøres ikke i det hele tatt).
+    // WP-N1b (K1): med begrenset-vakten på arver nøstede kall nå modellen (`model-scope.ts`), så gatewayen nekter et nøstet `finance*`-kall sentralt - og denne tjenesten leser den SENTRALE avgjørelsen i stedet for å vente på at
+    // transporten sender et valg: enten det eksplisitte valget (dybdeforsvar, direkte kall) ELLER det sentrale skopet (samme resultat som før, men uten et nektet nøstet kall og uten at hver kaller må huske det).
+    const withholdFinance = options.withholdFinance === true || withholdFinanceFromCurrentModel();
     const [ownerControl, pauseState, financeKillSwitch] = await Promise.all([
       requireData<OwnerControlState>(this.gateway, identity, "owner_controls", "get_control_state"),
       requireData<{ paused: string[] }>(this.gateway, identity, "situations", "get_pause_state"),
-      requireData<FinanceKillSwitch | null>(this.gateway, identity, "finance", "get_kill_switch", { tenant_id: identity.tenant_id })
+      withholdFinance ? Promise.resolve(null) : requireData<FinanceKillSwitch | null>(this.gateway, identity, "finance", "get_kill_switch", { tenant_id: identity.tenant_id })
     ]);
+    // `null` betyr ellers «aldri en rad» (se `ControlSurfaceStatus`): en holdt-tilbake avlesning får derfor et eksplisitt merke, slik at modellen aldri leser `null` som «ingen nødbryter».
+    // WP-N1b (K2): i tillegg formes `owner_control` (finanskoblinger/-legitimasjon ut, fritekst-begrunnelser holdt tilbake) og pausene (`spend` ut) når finans holdes tilbake; svaret får det nøytrale merket.
+    if (withholdFinance) {
+      return {
+        owner_control: shapeOwnerControlForCloud(ownerControl), situation_domain_pauses: { ...pauseState, paused: shapePausedDomainsForCloud(pauseState.paused) },
+        finance_kill_switch: financeKillSwitch, finance_kill_switch_withheld: true as const, ...financeWithheldMarker()
+      };
+    }
     return { owner_control: ownerControl, situation_domain_pauses: pauseState, finance_kill_switch: financeKillSwitch };
   }
 
@@ -333,12 +467,20 @@ export class ExecutiveService {
    * over - INGEN egen tilstand, INGEN direkte `SituationEngine`/
    * `OwnerControls`-tilgang fra denne pakken.
    */
-  async getDelegationBoard(identity: IdentityContext): Promise<DelegationBoard> {
+  async getDelegationBoard(identity: IdentityContext, options: { withholdFinance?: boolean } = {}): Promise<DelegationBoard> {
+    const withholdFinance = options.withholdFinance === true || withholdFinanceFromCurrentModel(); // WP-N1 (review B, F-B1) + WP-N1b (K1): se `getControlSurfaceStatus`.
     const [autonomyDomains, ownerControl, financeKillSwitch] = await Promise.all([
       requireData<SituationAutonomyPolicy[]>(this.gateway, identity, "situations", "list_autonomy_policies"),
       requireData<OwnerControlState>(this.gateway, identity, "owner_controls", "get_control_state"),
-      requireData<FinanceKillSwitch | null>(this.gateway, identity, "finance", "get_kill_switch", { tenant_id: identity.tenant_id })
+      withholdFinance ? Promise.resolve(null) : requireData<FinanceKillSwitch | null>(this.gateway, identity, "finance", "get_kill_switch", { tenant_id: identity.tenant_id })
     ]);
+    if (withholdFinance) {
+      const shaped = shapeOwnerControlForCloud(ownerControl);
+      return {
+        autonomy_domains: shapeAutonomyPoliciesForCloud(autonomyDomains), frozen_connectors: shaped.frozen_connectors, revoked_credentials: shaped.revoked_credentials,
+        finance_kill_switch: financeKillSwitch, finance_kill_switch_withheld: true as const, ...financeWithheldMarker()
+      };
+    }
     return {
       autonomy_domains: autonomyDomains,
       frozen_connectors: ownerControl.frozen_connectors,
@@ -465,6 +607,17 @@ export class ExecutiveService {
   }
 
   /**
+   * WP-H1/H2: lese-porten for de per-senter verktøyene (`executive.get_<senter>_center`). SAMME port som `authorizeInfraStatus` (eier OG enhetssignert økt, `authorizeRead`) og FAIL-CLOSED også uten register:
+   * i motsetning til `get_control_center` (H0, slipper gjennom uten register fordi det da ikke er noe å lekke) har disse verktøyene ingen grunn til å være åpne for noen når eier-registeret mangler.
+   * Avslaget er en vanlig `tool.denied`-revisjonsrad FØR noe bygges.
+   */
+  authorizeControlCenterRead(identity: IdentityContext): { allowed: boolean; reason: string } {
+    const registry = this.options.controlCenters;
+    if (!registry) return { allowed: false, reason: "control_center_owner_check_not_configured" };
+    return registry.authorizeRead(identity);
+  }
+
+  /**
    * WP-H0 (JARVIS-087): eier-kun-porten for kontrollsenterets MUTASJONER (`cancel_task`). I motsetning til lesingen over er den FAIL-CLOSED også uten register: en skrivehandling slippes aldri gjennom fordi
    * «det ikke er noe å lekke». Samme eier-predikat (`isOwner`, i drift `resolveAuthorityMode(...) === "SOVEREIGN"`) som kontrollsentrene bruker.
    */
@@ -475,17 +628,39 @@ export class ExecutiveService {
   }
 
   /** WP-H0: oversikt over de ti kontrollsentrene (registrerte bygges, øvrige listes som ikke koblet inn). RENT lesende. */
-  async getControlCenterOverview(identity: IdentityContext): Promise<ControlCenterOverview> {
+  async getControlCenterOverview(identity: IdentityContext, options: { withhold?: readonly ControlCenterId[]; restrictFinance?: boolean } = {}): Promise<ControlCenterOverview> {
     const registry = this.options.controlCenters;
-    if (registry) return registry.overview(identity);
+    if (registry) return registry.overview(identity, options);
     return composeControlCenterOverview([], new Date());
   }
 
+  /** WP-N1 (review B): skal nøstede finansavlesninger holdes tilbake? Kun med begrenset-vakten PÅ (`withholdFinanceFromCloud`, satt fra main.ts) OG en skymodell/ukjent modell. Flagg AV = alltid `false` (identisk med main). */
+  withholdsFinanceFromCloud(model: { provider: string; model: string } | undefined): boolean {
+    return this.options.withholdFinanceFromCloud === true && this.isCloudServed(model);
+  }
+
+  /** Gjennomgang M2: betjenes kallet av en SKYmodell? `false` uten modell (siden/ruten) og for en lokal modell; `true` for sky og alt ukjent (fail-closed). */
+  isCloudServed(model: { provider: string; model: string } | undefined): boolean {
+    if (model === undefined) return false;
+    const local = this.options.servedLocally;
+    if (local === undefined) return true;
+    try {
+      return local(model) !== true;
+    } catch {
+      return true;
+    }
+  }
+
+  /** Er senteret registrert (flagg på og avhengigheter koblet)? Brukes for at en holdt-tilbake-melding aldri skal gis for et senter som ikke finnes. */
+  hasControlCenter(id: string): boolean {
+    return this.options.controlCenters?.has(id) === true;
+  }
+
   /** WP-H0: full rapport for ETT senter + deterministisk forklaring, eller `null` når senteret ikke er koblet inn. RENT lesende. */
-  async getControlCenterReport(identity: IdentityContext, center: string): Promise<{ report: ControlCenterReport; explanation_no: string } | null> {
+  async getControlCenterReport(identity: IdentityContext, center: string, options: ControlCenterBuildOptions = {}): Promise<{ report: ControlCenterReport; explanation_no: string } | null> {
     const registry = this.options.controlCenters;
     if (!registry) return null;
-    const report = await registry.report(center, identity);
+    const report = await registry.report(center, identity, options);
     return report === null ? null : { report, explanation_no: explainControlCenterNo(report) };
   }
 

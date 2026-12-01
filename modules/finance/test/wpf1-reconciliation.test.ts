@@ -267,6 +267,24 @@ describe("C: tom tenant og dormante sjekker er SYNLIGE, ikke grønne", () => {
     fiken.listing = { entries: [], complete: true };
     expect((await svc.reconcileFinance(TENANT_EMPTY)).checks["fiken"]).toBe("ok");
   });
+
+  it("WP-SEC2 fiks-runde 1 (B-L2): en Fiken-lesefeil med et token i meldingen gir en redigert `failed:<kode>` i rapporten OG i den lagrede kjøringen (skann FØRST, deretter tegnrens og kutt)", async () => {
+    const token = ["gh", "p_"].join("") + "Zx3Qk9Lm2Vb7Nc4Rt8Wy1Hd5Fs6Jg0Pa8TnX"; // syntetisk, bygget sammensatt ved kjøring
+    const fiken = new FakeFiken();
+    const svc = new FinanceReconciliationService(appPool, { fiken });
+    for (const message of [`fiken_401 ${token} avvist`, `${"x".repeat(60)} ${token}`]) {
+      fiken.fail = new Error(message);
+      const report = await svc.reconcileFinance(TENANT_EMPTY);
+      expect(report.status).toBe("completed");
+      const stored = JSON.stringify((await sql("SELECT checks FROM finance_reconciliation_runs WHERE run_id = $1", [report.run_id]))[0]);
+      for (const text of [String(report.checks["fiken"]), stored]) {
+        expect(text).not.toContain(token);
+        expect(text).not.toContain("Zx3Qk9Lm2Vb7");
+      }
+      expect(String(report.checks["fiken"]).length).toBeLessThanOrEqual("failed:".length + 80);
+      if (message.startsWith("fiken_401")) expect(report.checks["fiken"]).toBe("failed:fiken_401__REDACTED:github_token__avvist");
+    }
+  });
 });
 
 describe("D: lokale funn - registrert, flagget, varslet én gang, idempotent, autolukket, gjenåpnet", () => {

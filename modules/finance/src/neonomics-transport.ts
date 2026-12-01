@@ -55,8 +55,10 @@ const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 500;
 const TOKEN_REFRESH_SKEW_MS = 60_000;
 
-import { financeSignal, isRetrySafe } from "./http.ts";
+import { financeBackoff, financeFetch, isRetrySafe } from "./http.ts";
+import { expectAccessToken, expectArray, expectCurrency, expectDecimalMinorUnits, expectId, expectRecord, expectStatus, optionalCurrency, readJsonBody, type ResponseContext } from "./provider-response.ts";
 
+import { clipRedacted } from "@jarvis/core";
 export type NeonomicsEnvironment = "sandbox" | "production";
 
 export function neonomicsApiBaseUrl(environment: NeonomicsEnvironment): string {
@@ -92,21 +94,17 @@ export class NeonomicsPaymentAuthorizationRequiredError extends Error {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /** Avkortet (200 tegn), token-/header-fri sanering av feilkropp - ALDRI rå headere/hemmeligheter i meldingen (byggeordrens §25). */
 function classifyErrorBody(rawBody: string): { message: string; errorCode: number | null } {
   try {
     const parsed = JSON.parse(rawBody) as { errorCode?: number | string; message?: string };
     const code = parsed.errorCode !== undefined ? Number(parsed.errorCode) : null;
     return {
-      message: typeof parsed.message === "string" ? parsed.message.slice(0, 200) : rawBody.slice(0, 200).trim() || "no_body",
+      message: typeof parsed.message === "string" ? clipRedacted(parsed.message, 200) : clipRedacted(rawBody, 200).trim() || "no_body",
       errorCode: Number.isFinite(code) ? (code as number) : null
     };
   } catch {
-    return { message: rawBody.slice(0, 200).trim() || "no_body", errorCode: null };
+    return { message: clipRedacted(rawBody, 200).trim() || "no_body", errorCode: null };
   }
 }
 
@@ -134,7 +132,12 @@ export interface NeonomicsBalance {
 
 export interface NeonomicsTransaction {
   id: string;
-  status: "pending" | "booked";
+  /**
+   * `unknown` (WP-FIN2 fiks-runde 1, FIX-5): leverandøren sendte en status vi ikke kjenner (`rejected`/`information`/`cancelled`/`reserved` ...) eller ingen status. Elementet FEILER IKKE hele siden
+   * (da stoppet ett avvikende element paginering og synk hver sveiperunde), men settes i KARANTENE av `BankingService.syncTransactions`: lagres som `pending` med flagget
+   * `BANK_TRANSACTION_STATUS_UNKNOWN` og bokføres/avstemmes aldri før leverandøren sender en kjent status. Før K7 bokførte `main` alt ikke-`pending` som `booked` (feil).
+   */
+  status: "pending" | "booked" | "unknown";
   /** Positiv = kredit (inn), negativ = debet (ut) hos de fleste PSD2-banker - transporten normaliserer til eksplisitt retning + absolutt beløp. */
   amountOre: number;
   direction: "debit" | "credit";
@@ -237,8 +240,7 @@ export class NeonomicsTransport implements NeonomicsGateway {
     if (this.cachedToken && this.cachedToken.expiresAtMs - TOKEN_REFRESH_SKEW_MS > now) {
       return this.cachedToken.token;
     }
-    const response = await fetch(`${this.baseUrl}/auth/realms/${encodeURIComponent(this.realm)}/protocol/openid-connect/token`, {
-        signal: financeSignal(),
+    const response = await financeFetch(`${this.baseUrl}/auth/realms/${encodeURIComponent(this.realm)}/protocol/openid-connect/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "client_credentials", client_id: this.clientId, client_secret: this.clientSecret }).toString()
@@ -247,18 +249,20 @@ export class NeonomicsTransport implements NeonomicsGateway {
       const { message } = classifyErrorBody(await response.text().catch(() => ""));
       throw new NeonomicsApiError(`neonomics_token_failed_${response.status}:${message}`, response.status, null, RETRYABLE_HTTP_STATUS.has(response.status));
     }
-    const body = (await response.json()) as { access_token: string; expires_in: number | string };
-    const expiresInMs = Number(body.expires_in) * 1000;
-    this.cachedToken = { token: body.access_token, expiresAtMs: now + (Number.isFinite(expiresInMs) && expiresInMs > 0 ? expiresInMs : 300_000) };
-    return body.access_token;
+    // WP-FIN2 (K7): token-utvekslingen er ingen pengemutasjon - et ugyldig svar er en typet feil (aldri `Bearer undefined`, aldri en cachet «undefined»).
+    const ctx: ResponseContext = { operation: "neonomics.access_token", mutation: false };
+    const body = expectRecord(await readJsonBody(response, ctx), ctx);
+    const accessToken = expectAccessToken(body, "access_token", ctx);
+    const expiresInMs = Number(body["expires_in"]) * 1000;
+    this.cachedToken = { token: accessToken, expiresAtMs: now + (Number.isFinite(expiresInMs) && expiresInMs > 0 ? expiresInMs : 300_000) };
+    return accessToken;
   }
 
-  private async request<T>(method: string, path: string, opts: { body?: unknown; sessionId?: string } = {}): Promise<T> {
+  private async request(ctx: ResponseContext, method: string, path: string, opts: { body?: unknown; sessionId?: string } = {}): Promise<unknown> {
     let lastError: NeonomicsApiError | null = null;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const token = await this.getAccessToken();
-      const response = await fetch(`${this.baseUrl}${path}`, {
-        signal: financeSignal(),
+      const response = await financeFetch(`${this.baseUrl}${path}`, {
         method,
         headers: {
           authorization: `Bearer ${token}`,
@@ -270,7 +274,7 @@ export class NeonomicsTransport implements NeonomicsGateway {
         ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {})
       });
       if (response.ok) {
-        return (await response.json()) as T;
+        return readJsonBody(response, ctx); // WP-FIN2 (K7): valideres strengt av den aktuelle metoden
       }
       const { message, errorCode } = classifyErrorBody(await response.text().catch(() => ""));
       // 1426/1428 er dokumenterte FLYT-signaler (samtykke/SCA kreves) -
@@ -281,109 +285,137 @@ export class NeonomicsTransport implements NeonomicsGateway {
       const retryable = RETRYABLE_HTTP_STATUS.has(response.status) && isRetrySafe(method, response.status, false);
       lastError = new NeonomicsApiError(`neonomics_api_failed_${response.status}:${message}`, response.status, errorCode, retryable);
       if (!retryable || attempt === MAX_ATTEMPTS) throw lastError;
-      await sleep(BASE_BACKOFF_MS * 2 ** (attempt - 1));
+      await financeBackoff(BASE_BACKOFF_MS * 2 ** (attempt - 1));
     }
     throw lastError ?? new NeonomicsApiError("neonomics_api_failed_unknown", 0, null, false);
   }
 
+  /** WP-FIN2 (K7): valgfri tekstfelt-informasjon (navn, kontonummer m.m.) - fraværende/ikke-streng = `null`. Id-er, beløp, valuta og status valideres strengt (se hver metode). */
+  private optionalString(record: Record<string, unknown>, field: string): string | null {
+    return typeof record[field] === "string" ? (record[field] as string) : null;
+  }
+
   async listBanks(): Promise<NeonomicsBank[]> {
-    const raw = await this.request<Array<Record<string, unknown>>>("GET", "/ics/v3/banks");
-    return raw.map((b) => ({
-      id: String(b["id"]),
-      bankDisplayName: typeof b["bankDisplayName"] === "string" ? (b["bankDisplayName"] as string) : null,
-      countryCode: typeof b["countryCode"] === "string" ? (b["countryCode"] as string) : null
-    }));
+    const ctx: ResponseContext = { operation: "neonomics.list_banks", mutation: false };
+    return expectArray(await this.request(ctx, "GET", "/ics/v3/banks"), ctx).map((item) => {
+      const b = expectRecord(item, ctx, "bank");
+      return { id: expectId(b, "id", ctx), bankDisplayName: this.optionalString(b, "bankDisplayName"), countryCode: this.optionalString(b, "countryCode") };
+    });
   }
 
   async createSession(bankId: string): Promise<{ sessionId: string }> {
-    const raw = await this.request<Record<string, unknown>>("POST", "/ics/v3/session", { body: { bankId } });
-    return { sessionId: String(raw["sessionId"]) };
+    const ctx: ResponseContext = { operation: "neonomics.create_session", mutation: true };
+    const raw = expectRecord(await this.request(ctx, "POST", "/ics/v3/session", { body: { bankId } }), ctx);
+    return { sessionId: expectId(raw, "sessionId", ctx) };
+  }
+
+  /** Autorisasjons-/samtykke-URL fra `links[].href` eller `url`. Mangler den, er det en typet feil (uendret kode) - aldri en gjettet URL. */
+  private linkUrl(body: unknown, ctx: ResponseContext, missingCode: string): string {
+    const raw = expectRecord(body, ctx);
+    const links = raw["links"] as Array<Record<string, unknown>> | undefined;
+    const href = Array.isArray(links) ? links.find((l) => typeof l?.["href"] === "string")?.["href"] : undefined;
+    const url = typeof href === "string" ? href : typeof raw["url"] === "string" ? (raw["url"] as string) : null;
+    if (!url) throw new NeonomicsApiError(missingCode, 200, null, false);
+    return url;
   }
 
   async getConsentUrl(sessionId: string, redirectUrl: string): Promise<{ url: string }> {
-    const raw = await this.request<Record<string, unknown>>("GET", `/ics/v3/consent/${encodeURIComponent(sessionId)}?redirect_url=${encodeURIComponent(redirectUrl)}`);
-    const links = raw["links"] as Array<Record<string, unknown>> | undefined;
-    const href = links?.find((l) => typeof l["href"] === "string")?.["href"];
-    const url = typeof href === "string" ? href : typeof raw["url"] === "string" ? (raw["url"] as string) : null;
-    if (!url) throw new NeonomicsApiError("neonomics_consent_url_missing", 200, null, false);
-    return { url };
+    const ctx: ResponseContext = { operation: "neonomics.get_consent_url", mutation: false };
+    return { url: this.linkUrl(await this.request(ctx, "GET", `/ics/v3/consent/${encodeURIComponent(sessionId)}?redirect_url=${encodeURIComponent(redirectUrl)}`), ctx, "neonomics_consent_url_missing") };
   }
 
   async listAccounts(sessionId: string): Promise<NeonomicsAccount[]> {
-    const raw = await this.request<Array<Record<string, unknown>>>("GET", "/ics/v3/accounts", { sessionId });
-    return raw.map((a) => ({
-      id: String(a["id"]),
-      accountName: typeof a["accountName"] === "string" ? (a["accountName"] as string) : null,
-      accountNumber: typeof a["accountNumber"] === "string" ? (a["accountNumber"] as string) : null,
-      currency: typeof a["currency"] === "string" ? (a["currency"] as string).toUpperCase() : null,
-      accountType: typeof a["accountType"] === "string" ? (a["accountType"] as string) : null
-    }));
+    const ctx: ResponseContext = { operation: "neonomics.list_accounts", mutation: false };
+    return expectArray(await this.request(ctx, "GET", "/ics/v3/accounts", { sessionId }), ctx).map((item) => {
+      const a = expectRecord(item, ctx, "account");
+      return {
+        id: expectId(a, "id", ctx),
+        accountName: this.optionalString(a, "accountName"),
+        accountNumber: this.optionalString(a, "accountNumber"),
+        // FIX-6: valuta er valgfri (fraværende = `null`; kjent PARTIAL, `banking-service.ts` har `?? "NOK"`), men en oppgitt valuta MÅ være tre bokstaver (aldri «», «NOKK» eller et tall lagret som valuta).
+        currency: optionalCurrency(a, "currency", ctx)?.toUpperCase() ?? null,
+        accountType: this.optionalString(a, "accountType")
+      };
+    });
   }
 
   async getBalances(sessionId: string, accountId: string): Promise<NeonomicsBalance[]> {
-    const raw = await this.request<Array<Record<string, unknown>>>("GET", `/ics/v3/accounts/${encodeURIComponent(accountId)}/balances`, { sessionId });
-    return raw.map((b) => ({
-      type: String(b["type"] ?? "unknown"),
-      amountOre: decimalToMinorUnits(String(b["amount"] ?? "0")),
-      currency: String(b["currency"] ?? "NOK").toUpperCase(),
-      referenceDate: typeof b["referenceDate"] === "string" ? (b["referenceDate"] as string) : null
-    }));
+    const ctx: ResponseContext = { operation: "neonomics.get_balances", mutation: false };
+    return expectArray(await this.request(ctx, "GET", `/ics/v3/accounts/${encodeURIComponent(accountId)}/balances`, { sessionId }), ctx).map((item) => {
+      const b = expectRecord(item, ctx, "balance");
+      return {
+        type: expectStatus(b, "type", ctx),
+        // Saldo er fortegnsbærende (overtrekk er gyldig). Manglende beløp er et ugyldig svar - aldri `?? "0"`; manglende valuta aldri `?? "NOK"`.
+        amountOre: expectDecimalMinorUnits(b, "amount", ctx, decimalToMinorUnits, { allowNegative: true }),
+        currency: expectCurrency(b, "currency", ctx).toUpperCase(),
+        referenceDate: this.optionalString(b, "referenceDate")
+      };
+    });
   }
 
   async listTransactions(sessionId: string, accountId: string, pageToken: string | null): Promise<NeonomicsTransactionPage> {
+    const ctx: ResponseContext = { operation: "neonomics.list_transactions", mutation: false };
     const path = `/ics/v3/accounts/${encodeURIComponent(accountId)}/transactions${pageToken ? `?page=${encodeURIComponent(pageToken)}` : ""}`;
-    const raw = await this.request<Record<string, unknown>>("GET", path, { sessionId });
-    const list = (Array.isArray(raw) ? raw : (raw["transactions"] as Array<Record<string, unknown>> | undefined)) ?? [];
-    const transactions: NeonomicsTransaction[] = list.map((t) => {
-      const signedOre = decimalToMinorUnits(String(t["amount"] ?? "0"));
+    const body = await this.request(ctx, "GET", path, { sessionId });
+    const wrapper = Array.isArray(body) ? null : expectRecord(body, ctx);
+    const list = wrapper === null ? (body as unknown[]) : expectArray(wrapper["transactions"], ctx, "transactions");
+    const transactions: NeonomicsTransaction[] = list.map((item) => {
+      const t = expectRecord(item, ctx, "transaction");
+      // FIX-5: kun `pending`/`booked` (uavhengig av store/små bokstaver) er kjent; alt annet (ukjent verdi, manglende felt, feil type) er `unknown` = karantene i tjenesten (aldri stille `booked`).
+      const rawStatus = typeof t["status"] === "string" ? t["status"].toLowerCase() : "";
+      const status: NeonomicsTransaction["status"] = rawStatus === "pending" || rawStatus === "booked" ? rawStatus : "unknown";
+      const signedOre = expectDecimalMinorUnits(t, "amount", ctx, decimalToMinorUnits, { allowNegative: true });
       return {
-        id: String(t["id"]),
-        status: t["status"] === "pending" ? "pending" : "booked",
+        id: expectId(t, "id", ctx),
+        status,
         amountOre: Math.abs(signedOre),
         direction: signedOre < 0 ? "debit" : "credit",
-        currency: String(t["currency"] ?? "NOK").toUpperCase(),
-        bookingDate: typeof t["bookingDate"] === "string" ? (t["bookingDate"] as string) : null,
-        valueDate: typeof t["valueDate"] === "string" ? (t["valueDate"] as string) : null,
-        counterpartyName: typeof t["counterpartyName"] === "string" ? (t["counterpartyName"] as string) : null,
-        referenceText: typeof t["referenceText"] === "string" ? (t["referenceText"] as string) : null,
-        bankTransactionCode: typeof t["bankTransactionCode"] === "string" ? (t["bankTransactionCode"] as string) : null
+        currency: expectCurrency(t, "currency", ctx).toUpperCase(),
+        bookingDate: this.optionalString(t, "bookingDate"),
+        valueDate: this.optionalString(t, "valueDate"),
+        counterpartyName: this.optionalString(t, "counterpartyName"),
+        referenceText: this.optionalString(t, "referenceText"),
+        bankTransactionCode: this.optionalString(t, "bankTransactionCode")
       };
     });
-    const nextPageToken = !Array.isArray(raw) && typeof raw["nextPageToken"] === "string" ? (raw["nextPageToken"] as string) : null;
+    const nextPageToken = wrapper !== null && typeof wrapper["nextPageToken"] === "string" ? (wrapper["nextPageToken"] as string) : null;
     return { transactions, nextPageToken };
   }
 
   async initiateDomesticPayment(input: InitiateNeonomicsPaymentInput): Promise<NeonomicsPaymentObject> {
-    const raw = await this.request<Record<string, unknown>>("POST", "/ics/v3/payments/domestic-transfer", {
-      sessionId: input.sessionId,
-      body: {
-        debtorAccount: { id: input.debtorAccountId },
-        creditorName: input.creditorName,
-        creditorAccount: { bban: input.creditorAccountIdentifier },
-        instrumentedAmount: minorUnitsToDecimalString(input.amountOre),
-        currency: input.currency,
-        remittanceInformationUnstructured: input.referenceText.slice(0, 140),
-        endToEndIdentification: input.endToEndReference
-      }
-    });
-    return { id: String(raw["id"]), status: String(raw["status"] ?? "PDNG") };
+    const ctx: ResponseContext = { operation: "neonomics.initiate_domestic_payment", mutation: true };
+    const raw = expectRecord(
+      await this.request(ctx, "POST", "/ics/v3/payments/domestic-transfer", {
+        sessionId: input.sessionId,
+        body: {
+          debtorAccount: { id: input.debtorAccountId },
+          creditorName: input.creditorName,
+          creditorAccount: { bban: input.creditorAccountIdentifier },
+          instrumentedAmount: minorUnitsToDecimalString(input.amountOre),
+          currency: input.currency,
+          remittanceInformationUnstructured: input.referenceText.slice(0, 140),
+          endToEndIdentification: input.endToEndReference
+        }
+      }),
+      ctx
+    );
+    // WP-FIN2 (K7): id og status er PÅKREVD (aldri `String(undefined)` som betalings-id og aldri `?? "PDNG"` som stille status) - banken kan ha utført betalingen: ukjent utfall.
+    return { id: expectId(raw, "id", ctx), status: expectStatus(raw, "status", ctx) };
   }
 
   async getPaymentAuthorizeUrl(sessionId: string, paymentId: string, redirectUrl: string): Promise<{ url: string }> {
-    const raw = await this.request<Record<string, unknown>>(
-      "GET",
-      `/ics/v3/payments/domestic-transfer/${encodeURIComponent(paymentId)}/authorize?redirect_url=${encodeURIComponent(redirectUrl)}`,
-      { sessionId }
-    );
-    const links = raw["links"] as Array<Record<string, unknown>> | undefined;
-    const href = links?.find((l) => typeof l["href"] === "string")?.["href"];
-    const url = typeof href === "string" ? href : typeof raw["url"] === "string" ? (raw["url"] as string) : null;
-    if (!url) throw new NeonomicsApiError("neonomics_authorize_url_missing", 200, null, false);
-    return { url };
+    const ctx: ResponseContext = { operation: "neonomics.get_payment_authorize_url", mutation: false };
+    return {
+      url: this.linkUrl(
+        await this.request(ctx, "GET", `/ics/v3/payments/domestic-transfer/${encodeURIComponent(paymentId)}/authorize?redirect_url=${encodeURIComponent(redirectUrl)}`, { sessionId }),
+        ctx, "neonomics_authorize_url_missing"
+      )
+    };
   }
 
   async getPayment(sessionId: string, paymentId: string): Promise<NeonomicsPaymentObject> {
-    const raw = await this.request<Record<string, unknown>>("GET", `/ics/v3/payments/domestic-transfer/${encodeURIComponent(paymentId)}`, { sessionId });
-    return { id: String(raw["id"]), status: String(raw["status"] ?? "PDNG") };
+    const ctx: ResponseContext = { operation: "neonomics.get_payment", mutation: false };
+    const raw = expectRecord(await this.request(ctx, "GET", `/ics/v3/payments/domestic-transfer/${encodeURIComponent(paymentId)}`, { sessionId }), ctx);
+    return { id: expectId(raw, "id", ctx), status: expectStatus(raw, "status", ctx) };
   }
 }

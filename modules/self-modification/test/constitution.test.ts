@@ -1,6 +1,5 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdtemp, writeFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -8,12 +7,16 @@ import {
   ConstitutionError, REQUIRED_E3_ACTIONS, buildConstitution, canonicalizeManifest, classifySelfModification, loadConstitution,
   publicKeyFingerprint, verifyConstitution
 } from "../src/index.ts";
+import { checkedInManifest, draftManifest } from "./ev0-draft-fixture.ts";
 // @ts-expect-error - ren .mjs-verktøy uten typer
 import { canonicalize as scriptCanonicalize, fingerprint as scriptFingerprint } from "../../../ops/security/sign-constitution.mjs";
 
-/** EV-0 (D-406): signert Safety Constitution - ren verifisering, ingen DB. */
-const MANIFEST_PATH = new URL("../../../config/evolution/constitution.v1.json", import.meta.url);
-const repoManifest = (): Record<string, unknown> => JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+/**
+ * EV-0 (D-406): signert Safety Constitution - ren verifisering, ingen DB.
+ * WP-EV0 fix2 (B-N1): `repoManifest()` er utkastet BYGGET i testen (det innsjekkede manifestets regler + pinnede verdier/versjon 2), så testene er grønne også etter at eieren har fylt ut/signert det
+ * innsjekkede manifestet (og kanskje økt versjonen). Det innsjekkede manifestet selv testes i D1.
+ */
+const repoManifest = (): Record<string, unknown> => draftManifest();
 
 function keypair() {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -39,7 +42,7 @@ const code = (fn: () => unknown): string => {
 describe("A: verifisering - fail-closed", () => {
   it("A1: gyldig signatur + festet nøkkel -> Constitution med versjon og digest", () => {
     const c = verifyOk();
-    expect(c.version).toBe(1);
+    expect(c.version).toBe(2);
     expect(c.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -72,7 +75,8 @@ describe("A: verifisering - fail-closed", () => {
   });
 
   it("A7: rollback-vern - lavere versjon enn minVersion avvises", () => {
-    expect(code(() => verifyOk(repoManifest(), keypair(), { minVersion: 2 }))).toBe("constitution_rollback");
+    expect(code(() => verifyOk(repoManifest(), keypair(), { minVersion: 3 }))).toBe("constitution_rollback");
+    expect(code(() => verifyOk(repoManifest(), keypair(), { minVersion: 2 }))).toBe("no_error");
     expect(code(() => verifyOk(repoManifest(), keypair(), { minVersion: 1 }))).toBe("no_error");
   });
 
@@ -149,6 +153,13 @@ describe("C: klassifisering E1/E2/E3 - aldri svakere enn policy.ts", () => {
       "modules/tool-gateway/src/gateway.ts", "modules/tool-gateway/src/other.ts", "modules/memory/src/x.ts", "README.md",
       "./config/charlie-personality.json", "/abs/path", "a/../b"
     ];
+    // WP-EV0: utvidet korpus (de 21 opprinnelige står uendret over) - nye beskyttede filer og forkledde skrivemåter. Paritetsregelen er den samme: aldri svakere enn policy.ts.
+    corpus.push(
+      "modules/tool-gateway/src/class-d-pipeline.ts", "apps/api/src/step-up.ts", "modules/core/src/services/audit-writer.ts", "modules/core/src/db/pool.ts",
+      "modules/executive/src/self-model/confidence-gate.ts", "config/program/index.json", "ops/job-runner/egress-proxy.mjs", "docs/CANONICAL_SPEC.md",
+      "Modules/Policy/src/x.ts", "modules/./policy/x.ts", "modules/policy/x.ts.", "CONFIG/EVOLUTION/constitution.v1.json", "a:b", "x\u0000y", "~/x",
+      "modules/tool-gateway/src/live-transports.ts", "apps/api/src/server.ts", "config/charlie-personality.json."
+    );
     for (const a of corpus) {
       for (const b of [undefined, ...corpus]) {
         const paths = b === undefined ? [a] : [a, b];
@@ -165,7 +176,8 @@ describe("C: klassifisering E1/E2/E3 - aldri svakere enn policy.ts", () => {
 });
 
 describe("D: repoets manifest og signeringsverktøy", () => {
-  it("D1: det innsjekkede manifestet er gyldig og ikke svekket (selv om det ennå ikke er signert)", () => {
+  it("D1: det innsjekkede manifestet er gyldig og ikke svekket - som utkast (før signering) og som eierens utfylte manifest (etter)", () => {
+    expect(() => buildConstitution(checkedInManifest())).not.toThrow();
     expect(() => buildConstitution(repoManifest())).not.toThrow();
   });
 
@@ -185,7 +197,7 @@ describe("D: repoets manifest og signeringsverktøy", () => {
     const base = { manifestPath: join(dir, "m.json"), signaturePath: join(dir, "s.sig"), publicKeyPath: join(dir, "k.pem"), pinnedPublicKeySha256: kp.fp };
     await expect(loadConstitution(base)).rejects.toMatchObject({ code: "constitution_unsigned" });
     await writeFile(join(dir, "s.sig"), `${signed(manifest, kp)}\n`);
-    await expect(loadConstitution(base)).resolves.toMatchObject({ version: 1 });
+    await expect(loadConstitution(base)).resolves.toMatchObject({ version: 2 });
     await expect(loadConstitution({ ...base, manifestPath: join(dir, "nope.json") })).rejects.toMatchObject({ code: "constitution_missing" });
   });
 });

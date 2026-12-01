@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0.0",
+  "component_id": "dx.error-codes",
+  "title": "Feilkode-register",
+  "summary": "Stabile feilkoder i elleve navnerom med eier, alvor og retryability, og oppslag fra eksisterende årsaksstrenger uten atferdsendring.",
+  "kind": "module",
+  "canonical_owner": {
+    "plan": "HF6",
+    "subsystem": "Diagnostikk DX0",
+    "d_refs": []
+  },
+  "runtime_state": "built_unwired",
+  "verification": "NOT_VERIFIED",
+  "last_verified": null,
+  "evidence_ref": null,
+  "contract": {
+    "version": "0.2.0",
+    "schema_version": null,
+    "files": [
+      "packages/contracts/src/error-codes.ts"
+    ],
+    "fingerprint": "sha256:7bc1dacd8e3118862b1f46934add1c9ef8f449fdb531bb5c42d4e6d1255f4a31",
+    "changed_at": "2026-11-27T06:18:45.889Z"
+  },
+  "code_paths": [
+    "packages/contracts/src/error-codes.ts"
+  ],
+  "state_store": {
+    "tables": [],
+    "planned_tables": [],
+    "runtime_tables": [],
+    "migrations": [],
+    "services": [],
+    "files": []
+  },
+  "events_out": [],
+  "events_in": [],
+  "dependencies": [],
+  "risk": {
+    "data_sensitivity": "PUBLIC_OR_LOW_SENSITIVITY",
+    "memory_spaces": [],
+    "max_action_class": "none",
+    "authority_domain": "diagnostics"
+  },
+  "owner": {
+    "role": "owner",
+    "escalation": "eier (se runbook)",
+    "runbook": "docs/runbooks/WPPGA_PROGRAM_INDEX.md"
+  },
+  "pending_work": [],
+  "notes": []
+}

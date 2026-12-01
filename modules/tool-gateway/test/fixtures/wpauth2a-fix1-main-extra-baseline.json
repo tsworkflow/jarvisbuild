@@ -1,0 +1,698 @@
+{
+ "baseline": "origin/main",
+ "baseline_sha": "4d828c1c619465de680043dbce231c2232b7a656",
+ "provenance": "generert av reviewer A (WP-AUTH2a) i en ren kopi av origin/main via git archive; kun scenariene med id x.*",
+ "scenarios": [
+  {
+   "id": "x.inflight",
+   "results": [
+    {
+     "ok": false,
+     "reason": "execution_in_flight_or_outcome_unknown"
+    }
+   ],
+   "calls": [],
+   "ledger": [
+    {
+     "idempotency_key": "x.inflight#k1",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "external_id": null,
+     "status": "reserved",
+     "before_state": null,
+     "after_state": null,
+     "postcondition_reason": null
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.execution_in_flight",
+     "decision": "DENY",
+     "reason": "execution_in_flight_or_outcome_unknown",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": "C",
+     "payload": {
+      "status": "reserved",
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.unverified_replay",
+   "results": [
+    {
+     "ok": false,
+     "reason": "postcondition_mismatch"
+    }
+   ],
+   "calls": [],
+   "ledger": [
+    {
+     "idempotency_key": "x.unverified_replay#k1",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "external_id": "e1",
+     "status": "unverified",
+     "before_state": null,
+     "after_state": null,
+     "postcondition_reason": "postcondition_mismatch"
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.postcondition_unverified",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": "C",
+     "payload": {
+      "reason": "postcondition_mismatch",
+      "replayed": true,
+      "external_id": "e1",
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.rate_limited",
+   "results": [
+    {
+     "ok": true,
+     "external_id": "e",
+     "output_trust": "internal",
+     "deduplicated": false
+    },
+    {
+     "ok": false,
+     "reason": "rate_limited"
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.rate_limited",
+     "action": "mutate",
+     "parameters": {
+      "target": "a"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.rate_limited#k1",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "external_id": "e",
+     "status": "succeeded",
+     "before_state": null,
+     "after_state": null,
+     "postcondition_reason": null
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.executed",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": "C",
+     "payload": {
+      "scopes": [
+       "gen:write"
+      ],
+      "rollback": "rull tilbake manuelt",
+      "external_id": "e",
+      "credential_ref": "GEN_C_TOKEN",
+      "policy_decision_id": "<id>"
+     }
+    },
+    {
+     "type": "tool.denied",
+     "decision": "DENY",
+     "reason": "rate_limited",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": null,
+     "payload": {
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.c.preflight_hang",
+   "results": [
+    {
+     "ok": true,
+     "external_id": "e",
+     "output_trust": "internal",
+     "deduplicated": false
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.c.preflight_hang",
+     "action": "read_state",
+     "parameters": {
+      "target": "a"
+     }
+    },
+    {
+     "transport": "x.c.preflight_hang",
+     "action": "mutate",
+     "parameters": {
+      "target": "a"
+     }
+    },
+    {
+     "transport": "x.c.preflight_hang",
+     "action": "read_state",
+     "parameters": {
+      "target": "a"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.c.preflight_hang#k1",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "external_id": "e",
+     "status": "succeeded",
+     "before_state": null,
+     "after_state": null,
+     "postcondition_reason": null
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.executed",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": "C",
+     "payload": {
+      "scopes": [
+       "gen:write"
+      ],
+      "recovery": {
+       "snapshot": null,
+       "procedure": "rull tilbake manuelt"
+      },
+      "rollback": "rull tilbake manuelt",
+      "after_state": null,
+      "external_id": "e",
+      "before_state": null,
+      "credential_ref": "GEN_C_TOKEN",
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.c.readback_fails",
+   "results": [
+    {
+     "ok": true,
+     "external_id": "e",
+     "data": {
+      "ok": true
+     },
+     "output_trust": "internal",
+     "deduplicated": false
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.c.readback_fails",
+     "action": "read_state",
+     "parameters": {
+      "target": "a"
+     }
+    },
+    {
+     "transport": "x.c.readback_fails",
+     "action": "mutate",
+     "parameters": {
+      "target": "a"
+     }
+    },
+    {
+     "transport": "x.c.readback_fails",
+     "action": "read_state",
+     "parameters": {
+      "target": "a"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.c.readback_fails#k1",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "external_id": "e",
+     "status": "succeeded",
+     "before_state": {
+      "v": 1
+     },
+     "after_state": null,
+     "postcondition_reason": null
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.executed",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": "C",
+     "payload": {
+      "scopes": [
+       "gen:write"
+      ],
+      "recovery": {
+       "snapshot": {
+        "v": 1
+       },
+       "procedure": "rull tilbake manuelt"
+      },
+      "rollback": "rull tilbake manuelt",
+      "after_state": null,
+      "external_id": "e",
+      "before_state": {
+       "v": 1
+      },
+      "credential_ref": "GEN_C_TOKEN",
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.c.timeout_retry",
+   "results": [
+    {
+     "ok": false,
+     "reason": "tool_failed:tool_timeout"
+    },
+    {
+     "ok": false,
+     "reason": "postcondition_unverified:tool_timeout_outcome_unknown"
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.c.timeout_retry",
+     "action": "mutate",
+     "parameters": {
+      "target": "a"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.c.timeout_retry#k1",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "external_id": null,
+     "status": "unverified",
+     "before_state": null,
+     "after_state": null,
+     "postcondition_reason": "postcondition_unverified:tool_timeout_outcome_unknown"
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.failed",
+     "decision": "DENY",
+     "reason": "tool_timeout",
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": "C",
+     "payload": {
+      "credential_ref": "GEN_C_TOKEN",
+      "outcome_unknown": true,
+      "policy_decision_id": "<id>"
+     }
+    },
+    {
+     "type": "tool.postcondition_unverified",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "gen-c",
+     "action": "mutate",
+     "capability_class": "C",
+     "payload": {
+      "reason": "postcondition_unverified:tool_timeout_outcome_unknown",
+      "replayed": true,
+      "external_id": null,
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.d.replay_succeeded",
+   "results": [
+    {
+     "ok": true,
+     "external_id": "e",
+     "output_trust": "internal",
+     "deduplicated": false,
+     "notified": true
+    },
+    {
+     "ok": true,
+     "external_id": "e",
+     "output_trust": "internal",
+     "deduplicated": true
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.d.replay_succeeded",
+     "action": "read_state",
+     "parameters": {
+      "target": "a"
+     }
+    },
+    {
+     "transport": "x.d.replay_succeeded",
+     "action": "mutate",
+     "parameters": {
+      "target": "a"
+     }
+    },
+    {
+     "transport": "x.d.replay_succeeded",
+     "action": "read_state",
+     "parameters": {
+      "target": "a"
+     }
+    },
+    {
+     "transport": "x.d.replay_succeeded",
+     "action": "read_state",
+     "parameters": {
+      "target": "a"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.d.replay_succeeded#k1",
+     "tool_id": "gen-d",
+     "action": "mutate",
+     "external_id": "e",
+     "status": "succeeded",
+     "before_state": {
+      "v": 1
+     },
+     "after_state": {
+      "v": 2
+     },
+     "postcondition_reason": null
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.executed",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "gen-d",
+     "action": "mutate",
+     "capability_class": "D",
+     "payload": {
+      "scopes": [
+       "gen:write"
+      ],
+      "recovery": {
+       "snapshot": {
+        "v": 1
+       },
+       "procedure": "rull tilbake manuelt"
+      },
+      "rollback": "rull tilbake manuelt",
+      "after_state": {
+       "v": 2
+      },
+      "external_id": "e",
+      "before_state": {
+       "v": 1
+      },
+      "credential_ref": "GEN_C_TOKEN",
+      "policy_decision_id": "<id>"
+     }
+    },
+    {
+     "type": "tool.deduplicated",
+     "decision": null,
+     "reason": null,
+     "tool_id": "gen-d",
+     "action": "mutate",
+     "capability_class": null,
+     "payload": {
+      "external_id": "e",
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.prod.drive.move",
+   "results": [
+    {
+     "ok": true,
+     "external_id": "f1",
+     "data": {
+      "id": "f1"
+     },
+     "output_trust": "internal",
+     "deduplicated": false
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.prod.drive.move",
+     "action": "get_metadata",
+     "parameters": {
+      "file_id": "f1",
+      "new_parent_folder_id": "p2"
+     }
+    },
+    {
+     "transport": "x.prod.drive.move",
+     "action": "move",
+     "parameters": {
+      "file_id": "f1",
+      "new_parent_folder_id": "p2"
+     }
+    },
+    {
+     "transport": "x.prod.drive.move",
+     "action": "get_metadata",
+     "parameters": {
+      "file_id": "f1",
+      "new_parent_folder_id": "p2"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.prod.drive.move#k1",
+     "tool_id": "drive",
+     "action": "move",
+     "external_id": "f1",
+     "status": "succeeded",
+     "before_state": {
+      "id": "f1",
+      "name": "a",
+      "parents": [
+       "p1"
+      ],
+      "trashed": false,
+      "mimeType": "text/plain",
+      "modifiedTime": "2026-01-01T00:00:00.000Z",
+      "headRevisionId": "r1"
+     },
+     "after_state": {
+      "id": "p2",
+      "name": "b",
+      "parents": [
+       "p1"
+      ],
+      "trashed": false,
+      "mimeType": "application/vnd.google-apps.folder",
+      "modifiedTime": "2026-01-01T00:00:00.000Z",
+      "headRevisionId": "r1"
+     },
+     "postcondition_reason": null
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.executed",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "drive",
+     "action": "move",
+     "capability_class": "C",
+     "payload": {
+      "scopes": [
+       "drive.write"
+      ],
+      "recovery": {
+       "snapshot": {
+        "id": "f1",
+        "name": "a",
+        "parents": [
+         "p1"
+        ],
+        "trashed": false,
+        "mimeType": "text/plain",
+        "modifiedTime": "2026-01-01T00:00:00.000Z",
+        "headRevisionId": "r1"
+       },
+       "procedure": "flytt tilbake til den opprinnelige foreldremappen"
+      },
+      "rollback": "flytt tilbake til den opprinnelige foreldremappen",
+      "after_state": {
+       "id": "p2",
+       "name": "b",
+       "parents": [
+        "p1"
+       ],
+       "trashed": false,
+       "mimeType": "application/vnd.google-apps.folder",
+       "modifiedTime": "2026-01-01T00:00:00.000Z",
+       "headRevisionId": "r1"
+      },
+      "external_id": "f1",
+      "before_state": {
+       "id": "f1",
+       "name": "a",
+       "parents": [
+        "p1"
+       ],
+       "trashed": false,
+       "mimeType": "text/plain",
+       "modifiedTime": "2026-01-01T00:00:00.000Z",
+       "headRevisionId": "r1"
+      },
+      "credential_ref": "JARVIS_GOOGLE_TOKEN",
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.prod.drive.create_file",
+   "results": [
+    {
+     "ok": true,
+     "external_id": "nf1",
+     "data": {
+      "id": "nf1",
+      "name": "nytt"
+     },
+     "output_trust": "internal",
+     "deduplicated": false
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.prod.drive.create_file",
+     "action": "create_file",
+     "parameters": {
+      "name": "nytt",
+      "content": "x"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.prod.drive.create_file#k1",
+     "tool_id": "drive",
+     "action": "create_file",
+     "external_id": "nf1",
+     "status": "succeeded",
+     "before_state": null,
+     "after_state": null,
+     "postcondition_reason": null
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.executed",
+     "decision": "ALLOW",
+     "reason": null,
+     "tool_id": "drive",
+     "action": "create_file",
+     "capability_class": "C",
+     "payload": {
+      "scopes": [
+       "drive.write"
+      ],
+      "rollback": "legg det opprettede dokumentet (external_id) i papirkurven",
+      "external_id": "nf1",
+      "credential_ref": "JARVIS_GOOGLE_TOKEN",
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  },
+  {
+   "id": "x.prod.github.create_pr_conflict",
+   "results": [
+    {
+     "ok": false,
+     "reason": "tool_failed:github_api_error_422:Validation Failed"
+    }
+   ],
+   "calls": [
+    {
+     "transport": "x.prod.github.create_pr_conflict",
+     "action": "create_pr",
+     "parameters": {
+      "repo": "owner/repo",
+      "branch": "feature/x",
+      "title": "T"
+     }
+    }
+   ],
+   "ledger": [
+    {
+     "idempotency_key": "x.prod.github.create_pr_conflict#k1",
+     "tool_id": "github",
+     "action": "create_pr",
+     "external_id": null,
+     "status": "failed",
+     "before_state": null,
+     "after_state": null,
+     "postcondition_reason": "tool_failed:github_api_error_422:Validation Failed"
+    }
+   ],
+   "audit": [
+    {
+     "type": "tool.failed",
+     "decision": "DENY",
+     "reason": "github_api_error_422:Validation Failed",
+     "tool_id": "github",
+     "action": "create_pr",
+     "capability_class": "C",
+     "payload": {
+      "credential_ref": "JARVIS_GITHUB_TOKEN",
+      "outcome_unknown": false,
+      "policy_decision_id": "<id>"
+     }
+    }
+   ]
+  }
+ ]
+}

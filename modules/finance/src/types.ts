@@ -11,6 +11,8 @@
  * webhook-hendelses-identiteten EXTERNAL_CANONICAL. Bank (resten av P1) og
  * kort/wallet (P2) er BEVISST IKKE bygget ennå - se `PaymentProvider` under.
  */
+import { clipRedacted } from "@jarvis/core";
+
 
 export type PaymentIntentState = "draft" | "submitted" | "provider_acknowledged" | "settled" | "failed" | "cancelled";
 export type ReconciliationState = "unreconciled" | "matched" | "mismatched";
@@ -210,7 +212,7 @@ export class PossibleDuplicatePaymentError extends Error {
  */
 export class ProviderOutcomeUnknownError extends Error {
   constructor(readonly subjectId: string, detail: string, cause?: unknown) {
-    super(`outcome_unknown:${detail}`.slice(0, 160), cause === undefined ? undefined : { cause });
+    super(clipRedacted(`outcome_unknown:${detail}`, 160), cause === undefined ? undefined : { cause }); // skann FØRST, kutt etterpå (fiks-runde 1, review B L3)
     this.name = "ProviderOutcomeUnknownError";
   }
 }
@@ -472,8 +474,12 @@ export class PaymentIntentNotVippsError extends Error {
  * precondition som Stripe (kun refunder en FAKTISK oppgjort betaling).
  */
 export class PaymentIntentNotAuthorizedError extends Error {
-  constructor(readonly paymentIntentId: string, readonly providerStatus: string | null) {
-    super(`payment_intent_not_authorized:${paymentIntentId}:${providerStatus ?? "unknown"}`);
+  /**
+   * `localState` (fiks-runde 2, FIX-B) er satt når det er intensjonens LOKALE tilstand som avviser capturen (ikke `provider_ref`/`provider_status`): en oppfrisking som melder AUTHORIZED etter en lokal
+   * cancel skriver `provider_status` tilbake, så `providerStatus` alene ville gitt en villedende melding («not_authorized:...:AUTHORIZED»). Meldingen er uendret når den ikke er satt.
+   */
+  constructor(readonly paymentIntentId: string, readonly providerStatus: string | null, readonly localState?: PaymentIntentState) {
+    super(`payment_intent_not_authorized:${paymentIntentId}:${providerStatus ?? "unknown"}${localState === undefined ? "" : `:local_state=${localState}`}`);
     this.name = "PaymentIntentNotAuthorizedError";
   }
 }
@@ -482,6 +488,21 @@ export class VippsTenantNotConfiguredError extends Error {
   constructor() {
     super("vipps_tenant_not_configured");
     this.name = "VippsTenantNotConfiguredError";
+  }
+}
+
+/**
+ * WP-FIN2 (D-486, K5b): en Vipps-betaling med OPPGJORTE (`settled`) eller UAVKLARTE captures kan aldri avsluttes som `cancelled` - da ville intensjonen være terminal mens penger er tatt,
+ * og `createVippsRefund` (krever `settled`) kunne aldri betale dem tilbake. Eksplisitt cancel kastes FØR noe leverandørkall.
+ *   - `settled_captures`: minst én capture er oppgjort.
+ *   - `capture_outcome_unresolved`: en capture står `submitted` (i flukt/ukjent) eller bærer `SUBMIT_OUTCOME_UNKNOWN` - leverandøren kan ha tatt pengene uten at Jarvis vet det.
+ * Hva Vipps' egen cancel betyr etter delvis capture er IKKE verifisert mot primærkilde (søkeutdrag: frigjør kun det ikke-fangede restbeløpet; se `FINANCE_D_CHAIN.md` §11) - et eget «delvis oppgjort»
+ * (frigi resten, behold det fangede) er eierens valg (Q-forslag) og er ikke bygget. Meldingen bærer aldri beløp.
+ */
+export class CancelBlockedByCapturesError extends Error {
+  constructor(readonly paymentIntentId: string, readonly reason: "settled_captures" | "capture_outcome_unresolved") {
+    super(`cancel_blocked_by_captures:${paymentIntentId}:${reason}`);
+    this.name = "CancelBlockedByCapturesError";
   }
 }
 

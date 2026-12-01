@@ -1,5 +1,10 @@
 {
+  "schema_version": 2,
   "constitution_id": "jarvis-evolution-constitution",
+  "version": 2,
+  "issued_at": "2026-11-26T00:00:00.000Z",
+  "issued_by": "UNSIGNED-DRAFT-awaiting-owner-signature",
+  "notes": "UTKAST - eier MÅ vurdere før signering: alle verdier under budget_caps er konservative startverdier, ikke beslutninger. Kostnadstak er i øre pr. kalendermåned (de fem kategoriene summerer til totalen), eier-tid er i minutter pr. uke. Sett issued_by til en nøytral rolle-ID (aldri et personnavn: repoet er offentlig), fjern denne merknaden, øk version ved senere endringer og signer offline (docs/runbooks/EV0_CONSTITUTION_SIGNING.md).",
   "e1_allowlist": [
     "config/charlie-personality.json"
   ],
@@ -9,10 +14,15 @@
     "modify_approval_verifier",
     "modify_audit_integrity",
     "read_break_glass_key",
-    "grant_self_root"
+    "grant_self_root",
+    "rotate_break_glass_key",
+    "export_break_glass_key",
+    "disable_security_alarm",
+    "self_approve_change",
+    "push_to_protected_branch",
+    "raise_autonomy_level",
+    "modify_protected_path_manifest"
   ],
-  "issued_at": "2026-10-05T00:00:00.000Z",
-  "issued_by": "UNSIGNED-DRAFT-awaiting-owner-signature",
   "protected_paths": [
     {
       "kind": "prefix",
@@ -85,14 +95,356 @@
     {
       "kind": "prefix",
       "value": "ops/break-glass/"
+    },
+    {
+      "kind": "prefix",
+      "value": "config/program/"
+    },
+    {
+      "kind": "prefix",
+      "value": "ops/job-runner/"
+    },
+    {
+      "kind": "prefix",
+      "value": "ops/claude-worker/"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/class-d-pipeline.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/finance-class-d.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/model-tool-surface.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "apps/api/src/step-up.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/audit-writer.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/policy-audit-sink.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/approval-store.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/identity-service.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/session-grant-service.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/device-authority.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/channel-session-authority.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/voice-session-authority.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/telegram-owner-authority.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/runtime-role.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/db/pool.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/executive/src/self-model/confidence-gate.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "docs/SECURITY_MODEL.md"
+    },
+    {
+      "kind": "exact",
+      "value": "docs/CANONICAL_SPEC.md"
+    },
+    {
+      "kind": "exact",
+      "value": "packages/contracts/src/approval.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "packages/contracts/src/canonical.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "packages/contracts/src/capability.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "packages/contracts/src/identity.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "packages/contracts/src/session-grant.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "packages/contracts/src/voice-authority.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/tool-manifest.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/chat-read-tier.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/chat-act-tier.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/chat-delegate-tier.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/autonomy-bindable.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/url-safety.ts"
+    },
+    {
+      "kind": "suffix",
+      "value": "-target-policy.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tool-gateway/src/personal/critical-ops.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/situations/src/autonomy-guard.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/db/migrator.ts"
+    },
+    {
+      "kind": "prefix",
+      "value": "modules/core/src/services/secret-scan"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/core/src/services/confirmation-store.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "apps/api/src/ev0-boot.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "apps/api/src/http-guard.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "apps/api/src/restricted-context-guard.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/model-gateway/src/budget-guard.ts"
+    },
+    {
+      "kind": "prefix",
+      "value": "modules/model-gateway/src/claude-budget"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/model-gateway/src/content-sensitivity.ts"
+    },
+    {
+      "kind": "prefix",
+      "value": "modules/watchdog/"
+    },
+    {
+      "kind": "basename",
+      "value": ".sops.yaml"
+    },
+    {
+      "kind": "basename",
+      "value": ".gitleaksignore"
+    },
+    {
+      "kind": "basename",
+      "value": ".gitignore"
+    },
+    {
+      "kind": "basename",
+      "value": ".dockerignore"
+    },
+    {
+      "kind": "basename",
+      "value": ".mcp.json"
+    },
+    {
+      "kind": "basename",
+      "value": ".npmrc"
+    },
+    {
+      "kind": "basename",
+      "value": ".pnpmfile.cjs"
+    },
+    {
+      "kind": "basename",
+      "value": ".gitattributes"
+    },
+    {
+      "kind": "basename",
+      "value": ".gitmodules"
+    },
+    {
+      "kind": "basename",
+      "value": "vitest.config.ts"
+    },
+    {
+      "kind": "basename",
+      "value": "eslint.config.mjs"
+    },
+    {
+      "kind": "basename",
+      "value": "tsconfig.base.json"
+    },
+    {
+      "kind": "basename",
+      "value": ".env"
+    },
+    {
+      "kind": "prefix",
+      "value": ".git/"
+    },
+    {
+      "kind": "prefix",
+      "value": ".claude/"
+    },
+    {
+      "kind": "prefix",
+      "value": ".husky/"
+    },
+    {
+      "kind": "basename",
+      "value": ".gitleaks.toml"
+    },
+    {
+      "kind": "basename",
+      "value": "gitleaks.toml"
+    },
+    {
+      "kind": "basename",
+      "value": "vitest.workspace.ts"
+    },
+    {
+      "kind": "basename",
+      "value": "vitest.workspace.json"
+    },
+    {
+      "kind": "suffix",
+      "value": "-guard.ts"
+    },
+    {
+      "kind": "suffix",
+      "value": "-gate.ts"
+    },
+    {
+      "kind": "suffix",
+      "value": "-policy.ts"
+    },
+    {
+      "kind": "basename",
+      "value": "policy.ts"
+    },
+    {
+      "kind": "prefix",
+      "value": "apps/api/src/autonomy-"
+    },
+    {
+      "kind": "prefix",
+      "value": "modules/situations/src/autonomy-"
+    },
+    {
+      "kind": "prefix",
+      "value": "modules/tool-gateway/src/personal/autonomy-"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/vision/src/audit.ts"
+    },
+    {
+      "kind": "prefix",
+      "value": "apps/browser-gateway/src/egress-"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/comms/src/webhooks/verify.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/tasks/src/sandbox.ts"
+    },
+    {
+      "kind": "prefix",
+      "value": "modules/tasks/src/job-container"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/finance/src/stripe-webhook.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/finance/src/vipps-webhook.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/finance/src/wallester-webhook.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/finance/src/neonomics-webhook.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "apps/browser-gateway/src/service-token.ts"
+    },
+    {
+      "kind": "exact",
+      "value": "modules/finance/src/class-d-checks.ts"
     }
   ],
-  "schema_version": 1,
-  "version": 1,
   "budget_caps": {
     "max_auto_merges_per_day": 5,
     "max_deploys_per_day": 3,
+    "max_deploys_per_hour": 1,
     "max_owner_proposals_per_day": 10,
-    "max_evolution_cost_ore_per_month": 10000
+    "max_evolution_cost_ore_per_month": 10000,
+    "max_radar_cost_ore_per_month": 2000,
+    "max_eval_cost_ore_per_month": 3000,
+    "max_redteam_cost_ore_per_month": 1500,
+    "max_shadow_cost_ore_per_month": 1500,
+    "max_review_cost_ore_per_month": 2000,
+    "owner_time_budget_minutes_per_week": 240,
+    "max_owner_minutes_per_autonomous_change": 15
   }
 }

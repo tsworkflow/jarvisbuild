@@ -412,6 +412,43 @@ describe("Q-20 ErasureService", () => {
     });
   });
 
+  it("N2 (WP-SEC2 fiks-runde 1, B-L2): en feil MED et token i meldingen returneres og lagres i erasure_requests.error redigert (skann FØRST, kutt etterpå)", async () => {
+    const sentinel = `SentinelFailRedact${randomUUID().replace(/-/g, "")}`;
+    await plantMemoryItem(TENANT_A, "personal", sentinel);
+    const token = ["gh", "p_"].join("") + "Zx3Qk9Lm2Vb7Nc4Rt8Wy1Hd5Fs6Jg0Pa8TnX";
+    for (const message of [`db down for ${token} again`, `${"x".repeat(190)} ${token}`]) {
+      const requestId = `req-${randomUUID()}`;
+      const faultyPool = {
+        connect: async () => {
+          const client = await appPool.connect();
+          const originalQuery = client.query.bind(client);
+          // @ts-expect-error - test-only monkeypatch av query (selv-restaurerende, som i N)
+          client.query = (...args: unknown[]) => {
+            const sql = args[0];
+            if (typeof sql === "string" && sql.startsWith("DELETE FROM summaries")) {
+              client.query = originalQuery;
+              throw new Error(message);
+            }
+            return originalQuery(...(args as Parameters<typeof originalQuery>));
+          };
+          return client;
+        }
+      } as unknown as pg.Pool;
+      const service = new ErasureService(faultyPool, sovereignPolicy, embedding);
+      const result = await service.executeErasure({ scope: { type: "memory_space", tenant_id: TENANT_A, memory_space_id: "personal" }, requestId, identity: identityFor(TENANT_A, "personal") });
+      expect(result.status).toBe("failed");
+      const stored = await adminPool.query("SELECT error FROM erasure_requests WHERE request_id=$1", [requestId]);
+      const persisted = String((stored.rows[0] as { error: string | null }).error);
+      for (const text of [String(result.error), persisted]) {
+        expect(text).not.toContain(token);
+        expect(text).not.toContain("Zx3Qk9Lm2Vb7");
+      }
+      expect(String(result.error)).toContain("[REDACTED"); // (kuttet til 200 tegn ETTER skanning: ved et token over kuttgrensen står bare starten av markøren igjen)
+    }
+    const cleanup = new ErasureService(appPool, sovereignPolicy, embedding);
+    await cleanup.executeErasure({ scope: { type: "memory_space", tenant_id: TENANT_A, memory_space_id: "personal" }, requestId: `req-cleanup-${randomUUID()}`, identity: identityFor(TENANT_A, "personal") });
+  });
+
   it("O: kjører ALLTID via en garantert non-bypass runtime-rolle (Q-21 regresjonsvakt)", async () => {
     const { rows } = await appPool.query(
       "SELECT rolsuper AS superuser, rolbypassrls AS bypassrls FROM pg_roles WHERE rolname = current_user"

@@ -1,0 +1,643 @@
+{
+  "version": 1,
+  "frozen_through_migration": 148,
+  "frozen_migrations": {
+    "001_identity.sql": "43445dff95bd3bd1bc067095f8d2d006e9aef7165ef892be62dac4bbe686c54b",
+    "002_sessions_events.sql": "f1445ac38c60132a1fb4fe926d74cf29c6bd0d32b307b72f6b2f37a1e2b79120",
+    "003_tasks_capabilities_approvals.sql": "78387a18dda59e49bb20f28c9015f3158b907d4d6b3dc6f3e6d707ad432c4ab2",
+    "004_audit_cost.sql": "9d07684940c5c01d39cebca378552094fadb3c688753e6d0c4b6497f27c9b2c8",
+    "005_rls.sql": "7ad01edfc79964297bebd559e98a90df94d13a717b2e5e617a33d844536c15ab",
+    "006_task_queue.sql": "f5ffafe714be2871648046138904072f7620122e6435a44d5c2d7796a77f69de",
+    "007_claim_function.sql": "32fa194634326f4c2412e7da8631ab4fb7ee0421e735565aa19cc9931ce6c79d",
+    "008_memory.sql": "26996adabf0dfb578b206db851e81d018316be9b450e5c86a51a507590de4e1b",
+    "009_worker.sql": "a26107f01d7319224cef6bf15de41313cb7d3393532fa416a6509ef285d1c975",
+    "010_tool_executions.sql": "c61752d40b1be4edcde7c9c9ef47f58243fd0f19081596c1078e3487e9ecb57f",
+    "011_runrate_evidence.sql": "c78df2f2af86f250e3190790f4dbb61c3bc365b687d412d8f9d218d5f25488f4",
+    "012_brief_seen.sql": "c918484fc143da2570c9f7932e9efc4bee83d999d9f2606f4e58cbb87e52a45b",
+    "013_scheduler_state.sql": "6016e36cc89b89f2e9f2b076032f772cefbbedd7ce8acf59a744bffcb273eb16",
+    "014_embeddings_pgvector.sql": "d75760e34c31c9a48f3a7ae875672333f6c54e83c9b7eae616582708d7c25a04",
+    "015_cost_events_mesh.sql": "46f958bf6a761aa9cba28304df8057baa7b72504fabf9713772a400dcbc8833f",
+    "016_cost_events_stream_metrics.sql": "1107791aca76f36b90ecc478fb7610c4ceac552328004c8d371baeaeae62e2af",
+    "017_knowledge.sql": "e21f8ae337acd4d35ccd3afd67f20ec598bc74aca6a6fc6de628d7e48acf1952",
+    "018_erasure.sql": "a5bf1b9a8a223e648e6638dc71504d6472165924d524db22a226996fd8316148",
+    "019_business.sql": "c24f1dff244a6a53ad0b36052b7f52d28fdf768b8ee806825e1825f668681f6d",
+    "020_business_open_loops.sql": "d2293c3574155496f34bf81f5fb55381526b854058b79f6e48b047a08a160e42",
+    "021_business_contact_email_lookup.sql": "4853aeb4594b41ed3747932dd1eb2878b11388e532ff868c49c52637962e6eb4",
+    "022_business_scoring.sql": "83aa7e4380f37563127f80af047a4f1b982a15b709de6bd9cf5d8de44c4e7d56",
+    "023_business_tenant_catalog.sql": "4c232dad9f6159be10a3418d8482817ad6fea8e0fbf7f74a92f9d1a14da3a94c",
+    "024_support.sql": "bb0ce2add56ab7bafd83645cc33bf91ddfcbbb228a20ea5e1309e7c7e154f945",
+    "025_business_open_loops_ticket_grant.sql": "0b09005977a86bc9ff7ecef8cce31749862c9051438509db7dbbe3569a0e3804",
+    "026_contracts.sql": "61768ff39f7fb0bbc56c53765639b84c5f1e68612464b163f955b7120107ba97",
+    "027_growth.sql": "669c4f32886827e346fef4a09920bf0170388964c8db0668f6c457137039c5bf",
+    "028_growth_attribution_tracking.sql": "6c43d9495d48f698cee6654ff2bf9f826f74e59d64df66c0d00f43aeedf72b4d",
+    "029_growth_action_recommendations.sql": "6c32ce779254631d15ef3286b5ae56aad50a9b9fc527c86d1547c26d62adab99",
+    "030_growth_execution_commands.sql": "554ff7062daa6fd497eefd2ac062f24e387b2d6d7dfc0a94b2caf5d27e47b3b1",
+    "031_growth_marketing_observations.sql": "03fcb5efefd0e9b8a0677a3bd0fa55e2a36d98b6649dd56f9865e2c06be14520",
+    "032_consent_governance.sql": "22532cbc389060e2ce83b5b7a269a50e5706fa50e4b0b6e47ac80c2015d603d3",
+    "033_consent_enforcement.sql": "35409e26aa8fde6cd5b6809ca031a7a5bcb67d8e5ffb1ce1ec66799499493985",
+    "034_github_rate_limit_state.sql": "d285978fe25e840f7eeeb839508b34db712615973ebfbf5b14439ef67ffb1301",
+    "035_worker_claim_profile_filter.sql": "cb3560a9e6beb0e8522a01455141ed123400ec796216489c0795ebdcbe7a41d6",
+    "036_incidents.sql": "b8ac012534a5a438136b38cae9d9c225377f676e43d7b65cbfa2331033df050e",
+    "037_infra_ops_v2.sql": "bb03870347e48e5be3d5d184c0a7b22948611aa74fe14fe9052129b3998d3db5",
+    "038_finance.sql": "3dcd6ed741874dc7346bab0b8940a59ddc475e0445d471f25195f495af1b56ca",
+    "039_finance_spend_integrity.sql": "60903d540a8eea770a332e54995cab660c019d3ced595455410b7d1b531554d3",
+    "040_stripe.sql": "8530564725f6ca1c7e67af5ee1a34a7966e596bf4ccb94020107f5cc14e3c201",
+    "041_vipps.sql": "a71b52dc25338000c520046271fb032639152716acd7d1a44a9cb056fdc2cc3b",
+    "042_neonomics.sql": "5515f104a593a1c2d45204429f2b0a5cd8a9613e79e4329cdebab84cc106bb36",
+    "043_wallester.sql": "d90f96dc6d2f596e68df72560d98215330bead07518c0f6b5cc75b7766f2e50e",
+    "044_finance_procurement_openloop.sql": "2e89867338b4d75f0fccb04ac4af3a56933c301f7e06601ef185e871e7ec2d33",
+    "045_finance_vendor_registry.sql": "a736f4c2b3f4aa9cfe46419a67d2c447741f02fd32ebe0294b7a08f546c19369",
+    "046_conversation_graph.sql": "39ece35c87a80a62ee9467dc4e6e92ebbc682434753f44cb23414f219aa321ec",
+    "047_product.sql": "2b09c4f6179517f544ac1734ef623da95a5cc62f42ee0befe7f0123c85941c10",
+    "048_operations.sql": "c07c3c99db2eecddd30a1dceba8e2217592952721eda9531038a19561efdf585",
+    "049_context_engine.sql": "d6ee236fdbfb890638581dc4a97ed5fabfe432b997c2ebad19199651a093f75c",
+    "050_location.sql": "65f5c690cab7a3f6340239e1c0de9508198ce09d6f667bc4ddf8ef813003740a",
+    "051_health.sql": "8e1a0a0b5675798d89d82add791cc5b7f0c7d9ee232ee4f27c2d63f5fd27604f",
+    "052_tenant_catalog_all.sql": "6360a6e016f516015a5a26c34836f3fde4b0516f6fc2617e739f6908c1b7d478",
+    "053_session_grants.sql": "573568dbf9041abc55eedf6522a2da66b5dee22b433333d3704ead5c0abd316c",
+    "054_tool_executions_postcondition.sql": "be075db151e0fc767337e990f3fcdaaa44d24dd3629ca12bfd85692b63ee3c76",
+    "055_vision.sql": "5e3478e1d931d053a6fcdd5874f9c518827aa7485f4ac1154dbf6e544ea6a4e3",
+    "056_situations.sql": "74571588bed882316b15ead7bd21a97136b4ca33c3b4c2fe5ae6cb0630a12269",
+    "057_situations_activation.sql": "2fb81fddd2c40875587b0ce1a4baf59a2899c59940c1e598456f853d97a7f1ad",
+    "058_owner_control_authority.sql": "9f9a1fee0b49a88f7e62829c353c805812edbbfb3e6cf132899c1615b3e0f047",
+    "059_governance.sql": "a32608a5b47db9fe236c9ebc7ca4a6f8413ab7c8c9c98bdb130e234f7beed7db",
+    "060_self_modification.sql": "8992d9ddcf910cb5d52f6c0c12e31d8a4dbd9485df98e08e79e41ba8c1936617",
+    "061_self_modification_code_change.sql": "674aad4de2eea717e437036b09fefd482e3e50de32cb2aaf9b16a88a966a4034",
+    "062_memory_erasure_bypass.sql": "3524bbb19f8bdc7eff20bf78a3c725be3445c4cb058e56292e37f4029c5a5095",
+    "063_device_revocation_approval_binding.sql": "7cf92e0186c8d3fa34ccb2f6ed197245b85094f20752994860d0a39fbd7627d2",
+    "064_definer_least_privilege.sql": "ee0e02febb0e1d7a7aee6f235e4993f079c551ea0f044e9983feb9bf1b241652",
+    "065_telegram_poll_state.sql": "93f7d0e37092198eb732001168bbafbce28e93f887a4b9ff38ad976d5f79934c",
+    "066_action_confirmations.sql": "7ec96cc6f812eedd1a600fa3f243ff8da31e025d58a55a0f4ef2e8415bfe0fca",
+    "067_action_confirmations_execute.sql": "c0446bf637c3d2795698c3faacf55d510238d0c1c8ffc9db8a6aeb4c25a7b071",
+    "068_memory_v2.sql": "e40bd49da334231d6d71c3003e65f6fd312d7e6bd2bff611d1982c4cb9612adb",
+    "069_self_modification_sha_binding.sql": "6cad8aa5790158bc56c83a1f22d0388e57efaa2cc5b2f63eb52a659ecb04f649",
+    "070_tool_executions_reserve.sql": "ec58a7fe1d917424324cb326c356aeed8abcec8b18f940c90ae7cf7cd0609bbc",
+    "071_scheduler_retry.sql": "23cc956792595c71d60b427ed5df8cf74934c0951d04a6eed3f8b2228493ed91",
+    "072_audit_correlation.sql": "3779972c962df707fe924e549ff8a8a1a9a903d379497bcff630b74cc9c3cb73",
+    "073_operational_retention.sql": "3de666ca58b957d2b6e13c75df1881a6e39b7abb43b9be2543e70fd35b9ae0d8",
+    "074_erasure_session_grants_cascade.sql": "aab7a9cb668cbdaa14d106a67eff392dc0027a8fb1c658125c3bc27d4534b658",
+    "075_evolution_change_ledger.sql": "42961b0769b698754f44ff3f4c2f79b3812ec91bbe5c380e4c7661b65646881a",
+    "076_task_delivery.sql": "d31c3fd6a30e18ea223a6e3d675d0901a55197d2f783cfd93937bd528a8f1bc2",
+    "077_connector_maintenance_log.sql": "bf56c6bdd35465d7b9edf8702e8fe3b72f6e3eb61b43b9e254a834689c9b6293",
+    "078_tenant_scope_fk_identity.sql": "6ece3cabba18aa788a8670da5ce7cb585a6f627a9669ff9629a71d76c6dcaa67",
+    "079_tenant_scope_fk_money.sql": "949d87a278a4c9042c0c91f5f4fd3a983fe02013bda6300ce257c2f7a3d58b20",
+    "080_tenant_scope_fk_rest.sql": "b5d9befa0f259451387eac93885f65739395c54c10739453033ad3d42ca6c197",
+    "081_tenant_scope_fk_incident_evidence.sql": "1f368033f3b2cb10c75f57cd786d624a6f6d727e8136e9db4fb8bfddf2c07e5c",
+    "082_owner_control_infra_mode.sql": "1ffa9c5f96f0d503fb1b7dadde5d334afe8c90afcf0f6e25658d7f7fe06ae35d",
+    "083_task_claim_poison_guard.sql": "72b2a9e37d07a3e6294a4ab97563ce95f8af0aae5f489d0372cfec11ef9d293e",
+    "084_task_claim_guard_safe_cap.sql": "2ba4aca6273d224821fb53a7784bc7ca82622986e9759fb091a60aa5971652d5",
+    "086_knowledge_space_aware.sql": "fd1c63e875811a991ac1b44638eaab351e45064448818d85d5ac8371b6c22543",
+    "087_knowledge_entity_graph.sql": "06cf7bc275582c1faefe808624685bda88bf10a66ae6de1bf5dd437606818d77",
+    "088_claim_verifications.sql": "534fddd38683cf0448ee0b049a326178b71405219145b181212b9dbdd3541bd6",
+    "089_business_pipeline_writes.sql": "265b8895272c99872b1889c30724e937874c4d35db829ff123dcdb67dae2db22",
+    "090_business_product_usage_churn.sql": "9af1095dfd877125aedd3c276ba77e443dca8d9a35a311a119dd8da29d9a9c5d",
+    "091_business_open_loop_calibration.sql": "87bd9070db74ca1f43ca9445ade7e2cb46460f3e19858c172972738c1fe46c41",
+    "096_incident_lifecycle.sql": "07821e2f9c7fd1337afff0a19789da318403605be59feb653849bca2704c95db",
+    "097_incident_truth_regime.sql": "eb7ece5b977e4ec3ce636e6bdd3eaf293cd6b251222b9aa2dbfacb86e3d4488e",
+    "098_incident_producer_runs.sql": "aa3d032e2ab54135823ab24f40a79e36322bf3dac52786d5fc36ca03390761e0",
+    "099_finance_d_chain.sql": "8c8dea7af71991bc6175f5408bf4f351e5a0998288c065e1b379548f05cb880b",
+    "100_finance_reconciliation.sql": "67a4e38f5b7a6e8f69d208b3da12eada0be42095f40659a0b6c279d91f39b8b7",
+    "101_finance_money_columns_immutable.sql": "717113c5f1a689add5bea867481df80d9733433e7c219b0a92189e9bc2d79e60",
+    "102_governance_provenance.sql": "94fb3d17f67d7fd2c3d8ed01e55332f498624b2ab10d786a24edefdc28745322",
+    "108_policy_decision_journal.sql": "cb9ff1f232d5c650b7bbdad1d36b23ec95df7626aed7016a019589a9d8b05145",
+    "112_growth_experiment_registry.sql": "67b28bbe2decc7bdf274fe5087119b31e6aead30d02bf0b26b886778c191f54f",
+    "113_growth_outcomes_and_write_journal.sql": "38762717dbf56d89e1e2dddde0f14c6dab749d3f5c7bcbcd0055fdab99687688",
+    "114_growth_execution_commands_executed.sql": "3ae5af147aa69aa34a3b68db87ead72db600e9cac85bf187aa696f26c35d00e9",
+    "115_cost_events_provider_at_idx.sql": "d732343fb592151e6f0b6472b8886880b170d9c4e13905903ff3be397023ae5f",
+    "117_conversation_channels_expand.sql": "0d9a545eca50832d39d131d858c6baea140f2babc3946e700175376b14773e78",
+    "118_comms_outbound_policy.sql": "75b26d1d18e2354a78179ac5f4ff2fc60d716ade3576284d1378f4b802cf8a4b",
+    "119_comms_meetings.sql": "49c28998a8d656b3947c2853d4ffc4b95ec781f69f6d52a9fc06460dd8a8be63",
+    "125_personal_action_journal.sql": "8290e90a678c10ee9409518794e6df6a10387d813c2c4684b13cc4cf8ff0a0a1",
+    "126_family_circle.sql": "b9fd7aea9915305e60b896363be25cfb94a7ee31bbcfc19de7c39ea47df0371c",
+    "127_family_shared_content.sql": "83aa181e9c8b92450f55dad91b71162ef23dc02f9f8ea8de2a77a67213b920b1",
+    "128_health_intake.sql": "42bb08000ace5a75894ea1ca957509a1665ec7e9164a55adf7151335614c7d44",
+    "133_vision_cameras.sql": "e5f94b91745eaa4d1bb718b106e3577e7d5a299da3088b5c8ad990cd0320de57",
+    "134_vision_snapshots.sql": "dc8483e707cefc28cae242eb8be5d83cec55d748952fdca042c0799ce57bb39b",
+    "135_vision_embeddings_inventory.sql": "0ed33b7e7b971da276472b88b9711b7609899e21c5ddacdb8c83d42f17b03a19",
+    "136_vision_capture_requests.sql": "ae7ce06f63421d6f21d78b94cec8711526acc6db9246fc1d931025a022ab7e09",
+    "137_vision_opening_event.sql": "64c276f0de5468e919039255a8df58f1407fe8d6288457f6efd50d1d8c9a19bf",
+    "139_situation_signals.sql": "8897196893f1eb4f9aa62de6df969799c87ebcec464857396b80a50ed448c4a0",
+    "140_messages_restricted.sql": "229c93f0f0f95d82d6412bc6d231468c0a93738fa7b805b4d38be4ac695acb72",
+    "141_comms_optout_lifecycle.sql": "68f05124960b81442b7731c6f81f4957fc98d02626757993925ab40a4342a4a0",
+    "142_comms_journal_integrity.sql": "20aab0ca60dde4cf862f1dfd0ab22dca1fe619da6290ec138f3042b549cd885d",
+    "143_comms_contact_conflicts.sql": "aa3ef8a1396fe700ec50c4cc047a692a6c6b6dd2e396c78bc0c58c8bf24e4973",
+    "144_personal_action_reconcile.sql": "e733bab8a0f2c5ed864d015df7df34aa3a6e6d038186ded7248c0a3e77882edb",
+    "148_situation_autonomy_scope.sql": "4f09d9308fb929ddc3163a89c44c2e7b3edc84b7f4d9dbf10b71ee32649f562a"
+  },
+  "bootstrap_tables": [
+    "schema_migrations"
+  ],
+  "classes": {
+    "GLOBAL": [
+      "capabilities",
+      "schema_migrations"
+    ],
+    "USER_OWNED": [
+      "people"
+    ],
+    "ORG_OWNED": [
+      "action_confirmations",
+      "approvals",
+      "artifacts",
+      "audit_events",
+      "bank_account_balances",
+      "bank_accounts",
+      "bank_consents",
+      "bank_transactions",
+      "brief_seen",
+      "business_activities",
+      "business_change_log",
+      "business_churn_assessments",
+      "business_companies",
+      "business_contacts",
+      "business_followups",
+      "business_leads",
+      "business_open_loops",
+      "business_opportunities",
+      "business_scores",
+      "card_authorizations",
+      "card_events",
+      "card_spend_policies",
+      "card_transactions",
+      "claim_evidence",
+      "claim_verifications",
+      "commitments",
+      "comms_authorized_accounts",
+      "comms_contact_conflicts",
+      "comms_inbound_events",
+      "comms_inbound_receipts",
+      "comms_meeting_commitments",
+      "comms_meeting_participants",
+      "comms_meetings",
+      "comms_outbound_log",
+      "comms_recipient_opt_outs",
+      "connector_maintenance_log",
+      "consent_decisions",
+      "consent_enforcement_events",
+      "consent_enforcement_policies",
+      "context_observations",
+      "contract_events",
+      "contract_obligations",
+      "contract_versions",
+      "contracts",
+      "conversation_channel_links",
+      "conversation_identities",
+      "conversation_identity_merges",
+      "cost_events",
+      "deadlines",
+      "decision_log",
+      "decisions",
+      "deployments",
+      "device_enrollment_tickets",
+      "devices",
+      "embeddings",
+      "entities",
+      "erasure_fingerprints",
+      "erasure_requests",
+      "events",
+      "family_delegations",
+      "family_events",
+      "family_invitations",
+      "family_list_items",
+      "family_lists",
+      "family_members",
+      "family_shares",
+      "finance_kill_switch",
+      "finance_procurement_items",
+      "finance_reconciliation_findings",
+      "finance_reconciliation_runs",
+      "finance_recurring_commitments",
+      "finance_spend_records",
+      "finance_spend_sync_cursors",
+      "finance_vendor_provider_bindings",
+      "finance_vendors",
+      "goal_key_results",
+      "goals",
+      "growth_write_journal",
+      "health_metric_observations",
+      "health_retention_policies",
+      "incident_diagnoses",
+      "incident_diagnosis_evidence",
+      "incident_evidence",
+      "incident_producer_runs",
+      "incident_repair_tasks",
+      "incident_transitions",
+      "incidents",
+      "infra_executions",
+      "infra_recovery_actions",
+      "knowledge_documents",
+      "knowledge_embeddings",
+      "knowledge_entities",
+      "knowledge_links",
+      "location_observations",
+      "location_retention_policies",
+      "location_zone_visits",
+      "location_zones",
+      "marketing_attributions",
+      "marketing_campaign_action_recommendations",
+      "marketing_campaign_events",
+      "marketing_campaign_execution_commands",
+      "marketing_campaign_observations",
+      "marketing_campaign_tracking_tags",
+      "marketing_campaigns",
+      "marketing_experiment_observations",
+      "marketing_experiment_outcomes",
+      "marketing_experiment_plans",
+      "marketing_experiment_variants",
+      "marketing_experiments",
+      "marketing_spend_events",
+      "memory_episodes",
+      "memory_item_entities",
+      "memory_items",
+      "memory_links",
+      "memory_profiles",
+      "memory_sources",
+      "memory_spaces",
+      "memory_vectors",
+      "memory_versions",
+      "messages",
+      "neonomics_webhook_events",
+      "operations_runbooks",
+      "operations_task_events",
+      "operations_tasks",
+      "operations_vendors",
+      "organizations",
+      "payment_intent_events",
+      "payment_intents",
+      "person_tenants",
+      "personal_action_journal",
+      "policy_decisions",
+      "product_item_events",
+      "product_items",
+      "product_usage_accounts",
+      "product_usage_events",
+      "projects",
+      "provider_cards",
+      "relations",
+      "revoked_device_keys",
+      "risks",
+      "rooms",
+      "scenarios",
+      "session_grants",
+      "sessions",
+      "sites",
+      "situation_assessments",
+      "situation_autonomy_policies",
+      "situation_feedback",
+      "situation_notification_policies",
+      "situation_rule_tuning",
+      "situation_signal_log",
+      "situation_subscriptions",
+      "situations",
+      "stripe_refunds",
+      "stripe_webhook_events",
+      "summaries",
+      "support_ticket_events",
+      "support_tickets",
+      "tasks",
+      "tenants",
+      "tool_executions",
+      "vipps_captures",
+      "vipps_refunds",
+      "vipps_webhook_events",
+      "vision_cameras",
+      "vision_capture_requests",
+      "vision_event_observations",
+      "vision_inventory_items",
+      "vision_retention_policies",
+      "vision_rooms",
+      "vision_snapshot_tombstones",
+      "vision_snapshots",
+      "wallester_webhook_events"
+    ],
+    "PLATFORM": [
+      "evolution_change_ledger",
+      "github_rate_limit_state",
+      "owner_control_state",
+      "scheduler_state",
+      "self_modification_requests",
+      "situation_domain_pauses",
+      "telegram_poll_state"
+    ]
+  },
+  "class_notes": {
+    "people": "USER_OWNED: personpost uten tenant_id; synlig kun via medlemskap (people_via_membership mot person_tenants). Raden tilhører personen, ikke en tenant.",
+    "tenants": "ORG_OWNED: selve organisasjonsregisteret (org = tenant, D-21); tenant_id er primærnøkkelen, så regelen tenant_fk_missing gjelder ikke tabellen selv.",
+    "capabilities": "GLOBAL: kapabilitetsregisteret (tool_id/action til klasse) uten tenant-data; runtime-rollen har kun SELECT.",
+    "schema_migrations": "GLOBAL: migratorens egen bokføring (opprettes av runMigrations, ikke av en .sql-fil); ingen tenant-data; runtime-rollen har kun SELECT.",
+    "evolution_change_ledger": "PLATFORM: globalt append-only endringsregister for selvendring (EV-0, D-408); hash-kjede + trigger, ingen tenant-data. Kjent unntak: runtime-rollen har SELECT/INSERT i dag (MC8a-F1, se exceptions).",
+    "github_rate_limit_state": "PLATFORM: global state per GitHub-credential_ref (infrastruktur), ikke tenant-data. Kjent unntak: runtime-rollen har tilgang i dag (MC8a-F1, se exceptions).",
+    "owner_control_state": "PLATFORM: global eier-kontroll (kill switch/frys/tilbakekalling, D-164): eierens egen autoritetstilstand, ikke tenant-data. Kjent unntak: runtime-rollen har tilgang i dag (MC8a-F1, se exceptions).",
+    "scheduler_state": "PLATFORM: global jobb-claim per (job_name, run_date) for flere instanser (infrastruktur), ikke tenant-data. Kjent unntak: runtime-rollen har tilgang i dag (MC8a-F1, se exceptions).",
+    "self_modification_requests": "PLATFORM: globale selvendringsforespørsler (eier-autorisert PR-flyt); coding_tenant_id er en peker, ikke tenant-eierskap. Kjent unntak: runtime-rollen har tilgang i dag (MC8a-F1, se exceptions).",
+    "situation_domain_pauses": "PLATFORM: global domene-pause satt av eier (D-163), ikke tenant-data. Kjent unntak: runtime-rollen har tilgang i dag (MC8a-F1, se exceptions).",
+    "telegram_poll_state": "PLATFORM: global holdbar getUpdates-offset per bot (infrastruktur, D-374), ikke tenant-data. Kjent unntak: runtime-rollen har tilgang i dag (MC8a-F1, se exceptions)."
+  },
+  "definer_allowlist": [
+    {
+      "signature": "claim_next_task(text,integer,text[])",
+      "reason": "Worker-køens claim på tvers av tenants (007/009/035/083/084): tenant er ikke kjent før en oppgave er valgt, så funksjonen må se alle tenants' tasks; oppdaterer kun lease-kolonnene (064)."
+    },
+    {
+      "signature": "jarvis_list_all_tenant_ids(integer)",
+      "reason": "Tenant-katalog for sveip uten tenant-kontekst (052, Q-27/D-65): returnerer kun tenant_id."
+    },
+    {
+      "signature": "jarvis_list_business_tenant_ids(integer)",
+      "reason": "Katalog over business-tenants for sveip uten tenant-kontekst (023): returnerer kun tenant_id."
+    },
+    {
+      "signature": "jarvis_session_grant_tenant(text)",
+      "reason": "Finner tenant for en grant_id (SHA-256 av et token kalleren holder) før tenant-kontekst finnes (053); lekker ingenting uten tokenet og avgjør ikke gyldighet."
+    },
+    {
+      "signature": "prune_operational_data(integer,integer,integer,integer,integer,integer)",
+      "reason": "Retensjon av utløpte driftsrader i begrensede batcher med faste gulv (073, D-395 JARVIS-074)."
+    },
+    {
+      "signature": "prune_policy_decisions(integer,integer)",
+      "reason": "Retensjon av policy-beslutningsjournalen (108, WP-K D-471): standard 90 dager, aldri under 30."
+    }
+  ],
+  "runtime_parent_allowlist": [],
+  "isolation_read_exceptions": [],
+  "definer_access": {
+    "approvals": {
+      "reason": "Retensjon (073, D-395 JARVIS-074): prune_operational_data leser nonce/expires_at og sletter utløpte godkjenninger (policyene begrenser til rader eldre enn 7 dager).",
+      "privileges": [
+        "DELETE",
+        "SELECT(expires_at,nonce)"
+      ],
+      "policies": [
+        "approvals_definer_prune_select|P|SELECT|using=(expires_at < (now() - '7 days'::interval))|check=-",
+        "approvals_definer_prune|P|DELETE|using=(expires_at < (now() - '7 days'::interval))|check=-"
+      ]
+    },
+    "device_enrollment_tickets": {
+      "reason": "Retensjon (073): prune_operational_data leser ticket_id/expires_at og sletter utløpte enrollment-billetter eldre enn 7 dager.",
+      "privileges": [
+        "DELETE",
+        "SELECT(expires_at,ticket_id)"
+      ],
+      "policies": [
+        "device_enrollment_tickets_definer_prune_select|P|SELECT|using=(expires_at < (now() - '7 days'::interval))|check=-",
+        "device_enrollment_tickets_definer_prune|P|DELETE|using=(expires_at < (now() - '7 days'::interval))|check=-"
+      ]
+    },
+    "policy_decisions": {
+      "reason": "Retensjon av policy-beslutningsjournalen (108, WP-K D-471): prune_policy_decisions leser decided_at og sletter rader eldre enn 30 dager.",
+      "privileges": [
+        "DELETE",
+        "SELECT(decided_at,decision_id,tenant_id)"
+      ],
+      "policies": [
+        "policy_decisions_definer_prune_select|P|SELECT|using=(decided_at < (now() - '30 days'::interval))|check=-",
+        "policy_decisions_definer_prune|P|DELETE|using=(decided_at < (now() - '30 days'::interval))|check=-"
+      ]
+    },
+    "scheduler_state": {
+      "reason": "Retensjon (073): prune_operational_data leser og sletter fullførte jobb-claims (job_name, run_date, completed_at); PLATFORM-tabell uten RLS.",
+      "privileges": [
+        "DELETE",
+        "SELECT(completed_at,job_name,run_date)"
+      ],
+      "policies": []
+    },
+    "session_grants": {
+      "reason": "Sesjons-grant: jarvis_session_grant_tenant (053) slår opp tenant for en grant_id, og retensjon (073) sletter utløpte eller tilbakekalte grants eldre enn 7 dager.",
+      "privileges": [
+        "DELETE",
+        "SELECT(expires_at,grant_id,revoked_at,tenant_id)"
+      ],
+      "policies": [
+        "session_grants_definer_lookup|P|SELECT|using=true|check=-",
+        "session_grants_definer_prune|P|DELETE|using=((expires_at < (now() - '7 days'::interval)) OR (revoked_at < (now() - '7 days'::interval)))|check=-"
+      ]
+    },
+    "tasks": {
+      "reason": "Worker-køens claim (007/009/035/064/083/084): claim_next_task velger oppgaver på tvers av tenants og oppdaterer kun lease- og statuskolonnene.",
+      "privileges": [
+        "SELECT(attempts,cancel_requested,checkpoint,contract,created_at,last_error,lease_expires_at,not_before,status,task_id,tenant_id)",
+        "UPDATE(attempts,claimed_at,finished_at,last_error,lease_expires_at,not_before,status,worker_id)"
+      ],
+      "policies": [
+        "tasks_definer_claim_select|P|SELECT|using=true|check=-",
+        "tasks_definer_claim_update|P|UPDATE|using=true|check=true"
+      ]
+    },
+    "tenants": {
+      "reason": "Tenant-katalog uten tenant-kontekst (023/052): jarvis_list_business_tenant_ids og jarvis_list_all_tenant_ids leser kun tenant_id og kind.",
+      "privileges": [
+        "SELECT(kind,tenant_id)"
+      ],
+      "policies": [
+        "tenants_definer_catalog|P|SELECT|using=true|check=-"
+      ]
+    },
+    "tool_executions": {
+      "reason": "Retensjon (073): prune_operational_data leser og sletter fullførte verktøykjøringer (succeeded/failed) eldre enn 30 dager.",
+      "privileges": [
+        "DELETE",
+        "SELECT(executed_at,idempotency_key,status,tenant_id)"
+      ],
+      "policies": [
+        "tool_executions_definer_prune_select|P|SELECT|using=((status = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (executed_at < (now() - '30 days'::interval)))|check=-",
+        "tool_executions_definer_prune|P|DELETE|using=((status = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (executed_at < (now() - '30 days'::interval)))|check=-"
+      ]
+    }
+  },
+  "exceptions": [
+    {
+      "rule": "platform_app_access",
+      "table": "evolution_change_ledger",
+      "detail": "SELECT,INSERT",
+      "reason": "EV-0 selvendringsledger (D-408): append-only (trigger forbyr UPDATE/DELETE/TRUNCATE), men INSERT/SELECT går via runtime-rollen (modules/self-modification/src/change-ledger.ts, apps/api/src/evolution-source.ts).",
+      "finding": "MC8a-F1"
+    },
+    {
+      "rule": "platform_app_access",
+      "table": "github_rate_limit_state",
+      "detail": "SELECT,INSERT,UPDATE",
+      "reason": "Global rate-limit-tilstand per GitHub-credential_ref (modules/tool-gateway/src/github-rate-limit-controller.ts): infrastruktur uten tenant-data, men skrivbar for runtime-rollen.",
+      "finding": "MC8a-F1"
+    },
+    {
+      "rule": "platform_app_access",
+      "table": "owner_control_state",
+      "detail": "SELECT,INSERT,UPDATE,DELETE",
+      "reason": "Global eier-kontroll (kill switch, frys, tilbakekalling; D-164). Leses og skrives i API-/worker-prosessene av modules/owner-controls og modules/policy via runtime-rollen: ingen egen plattform-DB-rolle finnes ennå (HF3 MC-5a).",
+      "finding": "MC8a-F1"
+    },
+    {
+      "rule": "platform_app_access",
+      "table": "scheduler_state",
+      "detail": "SELECT,INSERT,UPDATE",
+      "reason": "Global jobb-claim per (job_name, run_date) for flere instanser (modules/executive, core/src/services/operational-retention.ts): skrives av runtime-rollen; DELETE ligger hos jarvis_definer.",
+      "finding": "MC8a-F1"
+    },
+    {
+      "rule": "platform_app_access",
+      "table": "self_modification_requests",
+      "detail": "SELECT,INSERT,UPDATE,DELETE",
+      "reason": "Globale selvendringsforespørsler (modules/self-modification/src/service.ts): full tilgang for runtime-rollen selv om tjenesten ikke er koblet inn i aktiv flate (check-containment).",
+      "finding": "MC8a-F1"
+    },
+    {
+      "rule": "platform_app_access",
+      "table": "situation_domain_pauses",
+      "detail": "SELECT,INSERT,UPDATE,DELETE",
+      "reason": "Eier-satt domene-pause (D-163; modules/executive, modules/policy/src/owner-control-store.ts, modules/situations/src/signal-bus.ts): full tilgang for runtime-rollen.",
+      "finding": "MC8a-F1"
+    },
+    {
+      "rule": "platform_app_access",
+      "table": "telegram_poll_state",
+      "detail": "SELECT,INSERT,UPDATE",
+      "reason": "Holdbar getUpdates-offset per bot (D-374; modules/tool-gateway/src/live-transports.ts): infrastruktur, ikke tenant-data, men skrivbar for runtime-rollen.",
+      "finding": "MC8a-F1"
+    },
+    {
+      "rule": "policy_true",
+      "table": "people",
+      "detail": "people_via_membership:check",
+      "reason": "Dokumentert unntak (D-364 / Q-44, remediation-2-schema-invariants C): WITH CHECK (true) lar en tenant-kontekst opprette identitetsposter i people FØR medlemskapsraden finnes; lesing/endring begrenses av USING (medlemskap i person_tenants).",
+      "finding": "MC8a-F5"
+    },
+    {
+      "rule": "tenant_fk_missing",
+      "table": "audit_events",
+      "reason": "Ingen FK til tenants (004_audit_cost.sql: tenant_id text NOT NULL, i motsetning til cost_events). Trolig for at append-only revisjonsbevis (trigger forbid_mutation) ikke skal kunne blokkere eller kaskaderes av tenant-sletting (d395: APPEND_ONLY_EVIDENCE) - ikke bekreftet i dokumentasjonen. Eierbeslutning.",
+      "finding": "MC8a-F3"
+    },
+    {
+      "rule": "tenant_id_nullable",
+      "table": "wallester_webhook_events",
+      "reason": "043_wallester.sql: tenant_id er nullable (webhook mottatt før tenant-ruting). Radene er usynlige for alle tenant-policyer, og appen kan ikke sette inn en NULL-rad (WITH CHECK), så det er ingen lekkasje, men NOT NULL-regelen brytes. Forslag: SET NOT NULL etter pre-flight (ingen NULL-rader).",
+      "finding": "MC8a-F2"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "approvals",
+      "reason": "Ingen btree-indeks med tenant_id først (har (expires_at) (nonce) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX approvals_tenant_idx ON approvals (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "artifacts",
+      "reason": "Ingen btree-indeks med tenant_id først (har (artifact_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX artifacts_tenant_idx ON artifacts (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "commitments",
+      "reason": "Ingen btree-indeks med tenant_id først (har (commitment_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX commitments_tenant_idx ON commitments (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "deadlines",
+      "reason": "Ingen btree-indeks med tenant_id først (har (deadline_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX deadlines_tenant_idx ON deadlines (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "decisions",
+      "reason": "Ingen btree-indeks med tenant_id først (har (decision_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX decisions_tenant_idx ON decisions (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "device_enrollment_tickets",
+      "reason": "Ingen btree-indeks med tenant_id først (har (expires_at) (tenant_id,person_id) partiell (ticket_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX device_enrollment_tickets_tenant_idx ON device_enrollment_tickets (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "embeddings",
+      "reason": "Ingen btree-indeks med tenant_id først (har (memory_item_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX embeddings_tenant_idx ON embeddings (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "family_events",
+      "reason": "Ingen btree-indeks med tenant_id først (har (event_id) unik (tenant_id,starts_at) partiell); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX family_events_tenant_idx ON family_events (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "goal_key_results",
+      "reason": "Ingen btree-indeks med tenant_id først (har (goal_id) (key_result_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX goal_key_results_tenant_idx ON goal_key_results (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "incident_diagnosis_evidence",
+      "reason": "Ingen btree-indeks med tenant_id først (har (diagnosis_id,evidence_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX incident_diagnosis_evidence_tenant_idx ON incident_diagnosis_evidence (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "incident_repair_tasks",
+      "reason": "Ingen btree-indeks med tenant_id først (har (incident_id,task_id) unik (task_id)); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX incident_repair_tasks_tenant_idx ON incident_repair_tasks (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "knowledge_embeddings",
+      "reason": "Ingen btree-indeks med tenant_id først (har (knowledge_document_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX knowledge_embeddings_tenant_idx ON knowledge_embeddings (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "memory_item_entities",
+      "reason": "Ingen btree-indeks med tenant_id først (har (entity_id) (memory_item_id,entity_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX memory_item_entities_tenant_idx ON memory_item_entities (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "memory_versions",
+      "reason": "Ingen btree-indeks med tenant_id først (har (memory_item_id,version) (version_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX memory_versions_tenant_idx ON memory_versions (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "organizations",
+      "reason": "Ingen btree-indeks med tenant_id først (har (org_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX organizations_tenant_idx ON organizations (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "person_tenants",
+      "reason": "Ingen btree-indeks med tenant_id først (har (person_id,tenant_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX person_tenants_tenant_idx ON person_tenants (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "projects",
+      "reason": "Ingen btree-indeks med tenant_id først (har (project_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX projects_tenant_idx ON projects (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "relations",
+      "reason": "Ingen btree-indeks med tenant_id først (har (relation_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX relations_tenant_idx ON relations (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    },
+    {
+      "rule": "tenant_index_missing",
+      "table": "rooms",
+      "reason": "Ingen btree-indeks med tenant_id først (har (room_id) unik); oppslag går via nøkkel/forelder, ikke tenant_id. Ytelsesfunn, ikke isolasjonsbrudd: forslag CREATE INDEX rooms_tenant_idx ON rooms (tenant_id) i en ny migrasjon.",
+      "finding": "MC8a-F4"
+    }
+  ],
+  "exception_ceiling": {
+    "total": 29,
+    "per_rule": {
+      "platform_app_access": 7,
+      "policy_true": 1,
+      "tenant_fk_missing": 1,
+      "tenant_id_nullable": 1,
+      "tenant_index_missing": 19
+    }
+  }
+}

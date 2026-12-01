@@ -968,7 +968,11 @@ describe("K: endringsregisteret (EV-0, D-408) koblet inn i tjenesten", () => {
 
 describe("L: budsjettlås for automatiske merger (EV-0, D-409)", () => {
   const DIGEST = "f".repeat(64);
-  const caps = (n: number) => ({ max_auto_merges_per_day: n, max_deploys_per_day: 5, max_owner_proposals_per_day: 5, max_evolution_cost_ore_per_month: 1000 });
+  const caps = (n: number) => ({
+    max_auto_merges_per_day: n, max_deploys_per_day: 5, max_deploys_per_hour: 2, max_owner_proposals_per_day: 5, max_evolution_cost_ore_per_month: 1000,
+    max_radar_cost_ore_per_month: 200, max_eval_cost_ore_per_month: 300, max_redteam_cost_ore_per_month: 100, max_shadow_cost_ore_per_month: 100, max_review_cost_ore_per_month: 300,
+    owner_time_budget_minutes_per_week: 120, max_owner_minutes_per_autonomous_change: 10
+  });
 
   it("L1: grensen er nådd -> raden blir stående pending_ci (ikke feilet), eieren varsles ÉN gang, revisjon DENY, GitHub aldri kalt for merge", async () => {
     const requestId = await insertRequest();
@@ -1027,5 +1031,22 @@ describe("L: budsjettlås for automatiske merger (EV-0, D-409)", () => {
     expect((await service.sweepPendingRequests()).merged).not.toContain(requestId);
     const row = await appPool.query("SELECT status FROM self_modification_requests WHERE request_id=$1", [requestId]);
     expect(row.rows[0].status).toBe("pending_ci");
+  });
+
+  it("L6: (WP-EV0 fix2, B-N10) feilet telling varsles som en FEILET sjekk, ikke som «døgngrensen er nådd (null/5)»; revisjonen sier budget_check_failed med used null - og en nådd grense har fortsatt den gamle teksten", async () => {
+    const requestId = await insertRequest();
+    const broken = { countSince: async () => { throw new Error("db nede"); } };
+    const ledger = new ChangeLedger(appPool);
+    const { service, notified } = buildService({ changeLedger: { ledger, constitutionDigest: DIGEST }, budgetLock: new BudgetLock(caps(5), broken) });
+    await service.sweepPendingRequests();
+    await service.sweepPendingRequests();
+    const texts = notified.filter((t) => t.includes(requestId));
+    expect(texts).toHaveLength(1); // fortsatt ÉN gang
+    expect(texts[0]).toContain("budsjettsjekken");
+    expect(texts[0]).toContain("feilet");
+    expect(texts[0]).not.toMatch(/null|nådd|døgngrensen|\d\/\d/);
+    const audit = await adminPool.query(
+      "SELECT decision, reason, payload->'used' AS used, payload->>'limit' AS lim FROM audit_events WHERE type = 'self_modification.merge_blocked' AND payload->>'request_id' = $1", [requestId]);
+    expect(audit.rows).toEqual([{ decision: "DENY", reason: "budget_check_failed", used: null, lim: "5" }]);
   });
 });

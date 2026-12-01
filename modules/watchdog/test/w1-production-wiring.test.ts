@@ -28,16 +28,18 @@ describe("W1: @jarvis/watchdog er faktisk konsumert av worker-main.ts (WATCHDOG_
     expect(apiPackageJson).toMatch(/"@jarvis\/watchdog":\s*"workspace:\*"/);
   });
 
-  it("worker-main.ts importerer Watchdog/databaseCheck/stuckTasksCheck/costExplosionCheck/WatchdogEmergencyAlertSink fra @jarvis/watchdog", () => {
+  it("worker-main.ts importerer Watchdog/databaseCheck/stuckTasksAllTenantsCheck/costExplosionCheck/WatchdogEmergencyAlertSink fra @jarvis/watchdog", () => {
+    // WP-OPS2a K2: `stuckTasksCheck` (kun eier-tenanten) er byttet ut med `stuckTasksAllTenantsCheck` (alle tenants) - bevisst oppdatert.
     expect(workerMainSource).toMatch(
-      /import\s*\{[^}]*WatchdogEmergencyAlertSink[^}]*Watchdog[^}]*costExplosionCheck[^}]*databaseCheck[^}]*stuckTasksCheck[^}]*\}\s*from\s*"@jarvis\/watchdog"/s
+      /import\s*\{[^}]*WatchdogEmergencyAlertSink[^}]*Watchdog[^}]*costExplosionCheck[^}]*databaseCheck[^}]*stuckTasksAllTenantsCheck[^}]*\}\s*from\s*"@jarvis\/watchdog"/s
     );
   });
 
   it("worker-main.ts konstruerer ÉN Watchdog-instans og registrerer alle tre kanoniske sjekker", () => {
     expect(workerMainSource).toContain("new Watchdog(watchdogAlertSink, killSwitch)");
     expect(workerMainSource).toContain("watchdog.register(databaseCheck(pool))");
-    expect(workerMainSource).toContain("watchdog.register(stuckTasksCheck(pool, owner.tenant_id))");
+    expect(workerMainSource).toContain("watchdog.register(stuckTasksAllTenantsCheck(pool, { ownerTenantId: owner.tenant_id }))"); // WP-OPS2a K2: alle tenants, eierens tenant først (var `stuckTasksCheck(pool, owner.tenant_id)`)
+    expect(workerMainSource).not.toContain("stuckTasksCheck("); // den gamle eier-tenant-sjekken er ikke lenger registrert
     expect(workerMainSource).toMatch(/watchdog\.register\(\s*costExplosionCheck\(/);
     // Nøyaktig ÉN konstruksjon - ingen duplikat watchdog-instans i samme fil.
     expect(workerMainSource.match(/new Watchdog\(/g)?.length).toBe(1);

@@ -34,6 +34,11 @@ export interface TurnContext {
   limits: SurfaceLimits;
   /** Samlede verktøykall så langt i turen. */
   calls: { total: number };
+  /**
+   * WP-N1 (fiks-runde 1, F-A2): `true` når samtalemotoren har låst turen til SECRET_RESTRICTED (D-378: helse/finans, kun lokal modell) OG begrenset-vakten (WP-N1-flagget) er på. Settes KUN av trusted kode (samtalemotoren,
+   * aldri modellen/verktøyet); `MeshToolExecutor` sender det videre som `restrictedOrigin` til hvert verktøykall, så en bakgrunnsjobb som delegeres fra en LÅST tur kan få leveringen sin lagret begrenset. Utelatt = som før N1.
+   */
+  restricted?: true;
 }
 
 /** Kanaler der selve inputen er upålitelig fra første stund (tale-transkripsjon: STT-feil, omgivelser, andres stemmer). */
@@ -51,9 +56,36 @@ export function createTurnContext(surface: Surface, userMessage: string): TurnCo
  */
 const INFRA_STATUS_INTENT = /(åpne hendelser|hendelsesstatus|incident|driftsstatus|status på driften|infra-?status|skystatus|cloud-?status|er noe nede|hva er nede|produksjonsfeil|feilet utrulling|hvordan går det med skyen)/i;
 
+/**
+ * WP-H1/H2: per-senter lese-verktøy for kontrollsentrene - hvert med sitt EGET, smale uttrykk (kun eksplisitte senter-/statusfraser), aldri `executive`-familie-uttrykket: etter H0/C4/D4/E1 har familien så
+ * mange lesinger at flere treff på samme regex utkonkurrerer hverandre innenfor `max_tools_per_round` (samme lærdom som for driftsstatusen over). «kontrollsentrene» alene gir fortsatt `get_control_center`
+ * (H0, via familie-uttrykket); disse velges når eieren spør om ETT senter.
+ */
+// Gjennomgang L5: «avstemming» alene er flertydig (økonomisk avstemming, men også «avstemming av styret»/votering og «avstemming av forventninger») og ga en lokal tur og et verktøy uten finansgrunn. Kun finanskontekstene treffer:
+// bank-/regnskaps-/konto-/betalings-/bilags-/transaksjonsavstemming («bankavstemming», «avstemming av bank»), «avstemmingsfunn» og «avstemmingskjøring». Å velge for få er trygt (eieren kan si «finanssenteret»), å velge for mange låser turen lokalt.
+const FINANCE_CENTER_INTENT = /(finans-?sent(er|re)(t|et)?|finans-?kontroll|finansstatus|status (på|for) finans(en)?|finans-?nødbryter|nødbryter(en)? (for )?finans|ukjent utfall|(bank|regnskaps?|konto|betalings?|bilags?|transaksjons?)-?avstemming(en|er|ene|s)?\b|avstemming(en)? (av|mot|for) (bank|konto|regnskap|betaling|bilag|transaksjon)\w*|avstemmingsfunn|avstemmingskjøring(en|er|ene)?|betalingsintensjon(er|ene)?)/i;
+const MEMORY_CENTER_INTENT = /(minne-?sent(er|re)(t|et)?|minnestatus|status (på|for) minne(t)?|karantene(n)?\b|minneforslag|proveniens|styringsjournal(en)?|beslutningslogg(en)?|slettebevis)/i;
+const AGENT_CENTER_INTENT = /(agent-?sent(er|re)(t|et)?|agentstatus|status (på|for) agent(ene|er)?|kjørende (agenter|jobber)|hvilke (agenter|jobber) kjører|aktive (agenter|jobber)|nettverksomfang|worker(e|ne)? (status|kjører)|\blease(r|ne)?\b)/i;
+// WP-H2: samme mønster for de fire siste sentrene. «driftsstatus» og «status på driften» står bevisst IKKE i Drift-uttrykket (de velger `get_infra_status`, INFRA_STATUS_INTENT over).
+const OPERATIONS_CENTER_INTENT = /(drifts?-?sent(er|re)(t|et)?|driftskontroll|driftskapasitet|kapasitetsstatus|backup-?status|status (på|for) backup(en|ene)?|restore-?(test|øvelse|verifisering)|gjenopprettingstest|oppetid|runbook(s|er|ene)?\b|vakthund(en)?)/i;
+const VALUE_CENTER_INTENT = /(verdi-?sent(er|re)(t|et)?|verdi-?kontroll|verdiløkke(r|ne)?|spart tid|bruksfrekvens)/i;
+const PRIVACY_CENTER_INTENT = /(personvern-?sent(er|re)(t|et)?|personvernstatus|status (på|for) personvern(et)?|behandlingsoversikt(en)?|\bdpia(-?(er|ene))?\b|databehandler(e|ne)?)/i;
+const SECURITY_CENTER_INTENT = /(sikkerhets-?sent(er|re)(t|et)?|sikkerhetsstatus|status (på|for) sikkerhet(en)?|revisjonslogg(en)?|credential-?hendelser|mistenkelig(e)? (innhold|aktivitet)|eksfiltrer(ing|t)?|injeksjonsforsøk|selvtest(en)?|golden-?suite|gull-?suite)/i;
+// WP-B3 (D-475, EV-22): Evolusjon-senteret (tilleggssenter). BEVISST smalt: kun evolusjons-/endringsregister-/kostmodell-ordene. «hvordan utvikler du deg» og de rene «evolusjon»-ordene hører til hurtigbanen/`get_evolution_report`
+// (EXECUTIVE_SELF_INTENT) og velger IKKE senteret; «endringsforslag» alene er et vanlig ord (avtaler, kontrakter) og står derfor ikke her. Å velge for få er trygt (eieren kan si «evolusjonssenteret»); å velge for mange låser turen lokalt.
+const EVOLUTION_CENTER_INTENT = /(evolusjons-?sent(er|re)(t|et)?|evolusjons-?kontroll|evolusjonsberedskap|evolusjons-?forslag|endringsregister(et)?|kostmodell(en)?|sovende (evolusjons-?)?deler)/i;
+
 /** Intensjons-nøkkelord per handling. Kun handlinger som er tildelt flaten kan velges - dette er IKKE en autorisasjon, bare utvalg. */
 const INTENT_KEYWORDS: Readonly<Record<string, RegExp>> = {
   "executive.get_infra_status": INFRA_STATUS_INTENT,
+  "executive.get_finance_center": FINANCE_CENTER_INTENT,
+  "executive.get_memory_center": MEMORY_CENTER_INTENT,
+  "executive.get_agent_center": AGENT_CENTER_INTENT,
+  "executive.get_operations_center": OPERATIONS_CENTER_INTENT,
+  "executive.get_value_center": VALUE_CENTER_INTENT,
+  "executive.get_privacy_center": PRIVACY_CENTER_INTENT,
+  "executive.get_security_center": SECURITY_CENTER_INTENT,
+  "executive.get_evolution_center": EVOLUTION_CENTER_INTENT,
   "email.read_inbox": /(e-?post|\bmail\b|innboks|inbox|melding|brev)/i,
   "calendar.read_events": /(kalender|møte|avtale|timeplan|calendar|schedule|\bi dag\b|dagens|\bi morgen\b)/i,
   "github.read_issues": /(github|issue|repo\b|pull request|\bpr\b|\bbug\b|kodebase)/i,
@@ -218,6 +250,21 @@ function verbMatches(action: string, text: string): boolean {
 }
 /** Finans-verktøy (`finance_*`) gjør turen SECRET_RESTRICTED (D-378: kun lokal modell) - uavhengig av hvordan meldingen er formulert. */
 const RESTRICTED_TOOL_ID = /^finance(_|$)/;
+/**
+ * WP-H1: finansdata kan også ligge bak et `executive`-verktøy (Finans-senteret). En tur som velger det er låst lokalt (SECRET_RESTRICTED) på samme måte som `finance_*` - uansett hva meldingen sier.
+ * WP-H2 (gjennomgang M2): det samme gjelder Verdi-senteret (AI-kostnad i øre; strengeste regel inntil eieren har avgjort om den kan til sky).
+ * (`get_control_center` er ikke på listen: en SKYmodell får ikke finans-senteret via den heller - transporten holder det tilbake ved utførelse og bygger oversikten uten det; en lokal modell får det.)
+ */
+const RESTRICTED_TOOL_KEYS: ReadonlySet<string> = new Set(["executive.get_finance_center", "executive.get_value_center", "executive.get_evolution_center"]);
+
+/**
+ * Gjennomgang M2: er verktøyet LÅST i utvalget (en tur som velger det blir `SECRET_RESTRICTED`, kun lokal modell)? Brukes av invariant-testen «manifest `restricted` + modellflate => låst eller håndhevet ved utførelse».
+ * NB: låsen gjelder bare når verktøyet VELGES - en modell som kaller et ikke-valgt verktøy omgår den (`MeshToolExecutor` sjekker bare flate-tildelingen), derfor er finans-senteret i tillegg håndhevet ved
+ * utførelse (se `EXECUTION_GUARDED_RESTRICTED_KEYS` i `@jarvis/executive`).
+ */
+export function isSelectionLockedTool(toolId: string, action: string): boolean {
+  return RESTRICTED_TOOL_ID.test(toolId) || RESTRICTED_TOOL_KEYS.has(`${toolId}.${action}`);
+}
 
 /**
  * D-415: småprat uten saksinnhold (hilsen, takk, språk, klokkeslett) får INGEN verktøy. En liten lokal modell kalte statusverktøy på «hei»
@@ -239,7 +286,14 @@ export function isMetaComplaint(text: string): boolean {
 const OVERVIEW = /(oversikt|hva skjer|brief|morgenbrief|hva har jeg)/i;
 const OVERVIEW_KEYS = new Set(["email.read_inbox", "calendar.read_events", "github.read_issues"]);
 // WP-D1: `knowledge.search` rangeres rett etter minnesøket NÅR den er valgt (smale nøkkelord) - ellers ville tjenester med mange lese-handlinger (kontrakter, forretning) fylt verktøybudsjettet først.
-const ALWAYS_PRIORITY = ["memory.search", "knowledge.search", "email.read_inbox", "calendar.read_events", "github.read_issues", "executive.get_capability_status", "memory.propose"];
+// WP-H2: de syv per-senter-verktøyene (kontrollsentrene) står sist: de velges KUN når deres egen, smale intensjon treffer, men da må de rangeres foran familietreff (`operations.*` treffer «drift» og fylte ellers hele
+// budsjettet før `executive.get_operations_center` kom med).
+const ALWAYS_PRIORITY = [
+  "memory.search", "knowledge.search", "email.read_inbox", "calendar.read_events", "github.read_issues", "executive.get_capability_status", "memory.propose",
+  "executive.get_finance_center", "executive.get_memory_center", "executive.get_agent_center", "executive.get_operations_center", "executive.get_value_center", "executive.get_privacy_center", "executive.get_security_center",
+  // WP-B3 (D-475): tilleggssenteret Evolusjon står sist i samme gruppe (velges kun av sin egen, smale intensjon).
+  "executive.get_evolution_center"
+];
 
 export interface SurfaceSelection {
   selected: MeshToolMapping[];
@@ -341,7 +395,7 @@ export function selectSurfaceTools(
   for (const m of selected) {
     if (!granted.has(mappingKey(m))) throw new Error(`surface_selection_violation:${surface}:${mappingKey(m)}`);
   }
-  const restricted = selected.some((m) => RESTRICTED_TOOL_ID.test(m.tool_id));
+  const restricted = selected.some((m) => RESTRICTED_TOOL_ID.test(m.tool_id) || RESTRICTED_TOOL_KEYS.has(mappingKey(m)));
   return { selected, schema_tokens: tokens, limits, dropped, ...(restricted ? { min_sensitivity: "SECRET_RESTRICTED" as const } : {}) };
 }
 
@@ -350,8 +404,16 @@ export function selectSurfaceTools(
  * sin egen tekst, ellers kunne en modellskrevet prompt («finn e-poster fra banken») gå til sky selv om de samme ordene fra eieren hadde holdt turen lokal. Dette er en overmengde (superset) av utvalget
  * (ikke begrenset av verktøybudsjettet, ikke av småprat-regelen) - strengere, aldri løsere - og kjenner bare ordene i `TOOL_INTENTS` (jf. Q-52).
  */
-export function financeToolIntent(text: string): boolean {
-  return Object.entries(TOOL_INTENTS).some(([toolId, intent]) => RESTRICTED_TOOL_ID.test(toolId) && intent.test(text));
+export function financeToolIntent(text: string, options: FinanceIntentOptions = {}): boolean {
+  if (Object.entries(TOOL_INTENTS).some(([toolId, intent]) => RESTRICTED_TOOL_ID.test(toolId) && intent.test(text))) return true;
+  // Gjennomgang L5: er et begrenset kontrollsenter-verktøy REGISTRERT (flagget på), låser chatten en tur som velger det (`RESTRICTED_TOOL_KEYS`) - da holder senterets egne ord også en delegert jobb lokal (paritet).
+  // Uten `restrictedTools` (flaggene AV, standard) er svaret nøyaktig det samme som før H1.
+  return (options.restrictedTools ?? []).some((key) => RESTRICTED_TOOL_KEYS.has(key) && (INTENT_KEYWORDS[key]?.test(text) ?? false));
+}
+
+export interface FinanceIntentOptions {
+  /** Verktøynøkler (`tool_id.action`) for begrensede kontrollsenter-verktøy som faktisk er registrert (senterets flagg er på). Nøkler som ikke er utvalgslåst (`isSelectionLockedTool`) ignoreres. */
+  restrictedTools?: ReadonlyArray<string>;
 }
 
 const JOB_MEMORY_SPACES = ["personal", "business", "project", "health", "home", "guest", "shared"] as const;

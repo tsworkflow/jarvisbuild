@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
 import type pg from "pg";
 import type { IdentityContext, JsonValue } from "@jarvis/contracts";
-import { withTenantTransaction } from "@jarvis/core";
+import { clipRedacted, withTenantTransaction } from "@jarvis/core";
 import type { ToolGateway } from "./gateway.ts";
+import { configuredGithubRepo } from "./github-repo-lock.ts";
+import { splitTextForMessages } from "./text-chunks.ts";
 
 /**
  * Daily Executive Brief (v4.0 første Daily Value Loop).
@@ -138,9 +140,19 @@ export function buildStatusSource(gateway: ToolGateway | null, statusFile = "doc
         });
       }
       if (gateway) {
+        const repo = configuredGithubRepo();
         const issues = await gateway.execute({
-          identity, tool_id: "github", action: "read_issues", parameters: { repo: "tsworkflow/jarvisbuild" }
+          identity, tool_id: "github", action: "read_issues", parameters: { repo }
         });
+        if (!issues.ok) {
+          // «Ukjent ≠ ingen» (som D-396 for statusfilen): en GitHub-lesing som feiler (credential mangler, repoet er ikke tilgjengelig, Issues er AV i repoet -> GitHub svarer 410) skal ikke se ut som «ingen åpne issues».
+          items.push({
+            source: "github", ref: "issues-unavailable",
+            title: "GitHub-issues utilgjengelige", detail: `Kunne ikke lese issues i ${repo} (${issues.reason}) - antall åpne issues er UKJENT`,
+            at: new Date().toISOString(), score: 20,
+            why: "statuskilden kan ikke leses her", action: "sjekk GitHub-connectoren og at Issues er slått på i repoet"
+          });
+        }
         if (issues.ok) {
           const list = ((issues.data as { issues?: JsonValue[] } | undefined)?.issues ?? []) as Array<Record<string, string>>;
           for (const issue of list) {
@@ -196,11 +208,12 @@ export async function deliverChunkedTextViaTelegramDetailed(
   idempotencyPrefix: string
 ): Promise<ChunkedDeliveryResult> {
   let chunksSent = 0;
-  for (let i = 0; i < text.length; i += 3900) {
+  // WP-T1 fiks-1 (A-L6): delingen kutter aldri midt i et surrogatpar (en kuttet emoji ga to ensomme surrogater = `request_digest_invalid:lone_surrogate` i `enforce`); `offset` er startposisjonen i teksten, som før.
+  for (const { offset, text: part } of splitTextForMessages(text, 3900)) {
     const result = await gateway.execute({
       identity, tool_id: "telegram", action: "notify",
-      parameters: { message: text.slice(i, i + 3900) },
-      idempotency_key: `${idempotencyPrefix}-${i}`
+      parameters: { message: part },
+      idempotency_key: `${idempotencyPrefix}-${offset}`
     });
     if (!result.ok) return { ok: false, chunks_sent: chunksSent };
     chunksSent += 1;
@@ -224,7 +237,7 @@ export class DailyBrief {
         items.push(...(await source.collect(identity)));
       } catch (err) {
         // Én manglende connector velter aldri briefen - degrader pent.
-        errors.push({ source: source.name, error: (err as Error).message.slice(0, 80) });
+        errors.push({ source: source.name, error: clipRedacted((err as Error).message, 80) }); // (fiks-runde 1, review B L2: briefen går til eieren og modellen)
       }
     }
     // Dedupe på (source, ref) - samme hendelse presenteres aldri dobbelt.

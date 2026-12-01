@@ -104,7 +104,7 @@ export class OllamaEmbedding implements EmbeddingProvider {
   constructor(
     baseUrl: string,
     readonly model: string = DEFAULT_OLLAMA_EMBEDDING_MODEL,
-    options: { dim?: number; timeoutMs?: number; minSimilarity?: number } = {}
+    options: { dim?: number; timeoutMs?: number; minSimilarity?: number; noRedirect?: boolean } = {}
   ) {
     const base = model.replace(/:.*$/, "");
     const dim = options.dim ?? KNOWN_EMBEDDING_DIMS[base];
@@ -113,8 +113,11 @@ export class OllamaEmbedding implements EmbeddingProvider {
     this.embedUrl = `${normalizeEmbeddingBaseUrl(baseUrl)}/api/embed`;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
     this.minSimilarity = options.minSimilarity ?? 0.35;
+    // WP-G4b fiks-runde 1 (FIX-5, review B L1): `noRedirect: true` følger aldri en omdirigering (en 307/308 ville sendt minneinnholdet videre til `Location`); av som standard = ingen `redirect`-nøkkel (som før).
+    this.noRedirect = options.noRedirect === true;
   }
   private readonly timeoutMs: number;
+  private readonly noRedirect: boolean;
 
   async embed(text: string): Promise<number[]> {
     const [v] = await this.embedBatch([text]);
@@ -131,6 +134,7 @@ export class OllamaEmbedding implements EmbeddingProvider {
         method: "POST",
         headers: { "content-type": "application/json" },
         signal: AbortSignal.timeout(this.timeoutMs),
+        ...(this.noRedirect ? { redirect: "error" as const } : {}),
         body: JSON.stringify({ model: this.model, input, truncate: true })
       });
     } catch (err) {
@@ -195,13 +199,25 @@ export interface EmbeddingEnv {
 }
 
 /**
+ * Endepunktet embedding-provideren faktisk snakker med (WP-G3, review A-INFO-4): `null` når valget er `LocalHashEmbedding` (ingen nettverk) eller URL-en mangler. Én kilde for URL-valget:
+ * `createEmbeddingProviderFromEnv` bruker denne selv, og UA-9 (vision-runtime) validerer den som privat/lokal når kamerafunksjonen er på.
+ */
+export function embeddingEndpointFromEnv(env: EmbeddingEnv = process.env as EmbeddingEnv): string | null {
+  const provider = (env.JARVIS_EMBEDDING_PROVIDER ?? "").trim().toLowerCase();
+  const model = (env.JARVIS_EMBEDDING_MODEL ?? "").trim();
+  if (!(provider === "ollama" || (provider === "" && model !== ""))) return null;
+  const url = (env.JARVIS_EMBEDDING_URL || env.JARVIS_OLLAMA_URL || env.JARVIS_GEMMA_LOCAL_URL || "").trim();
+  return url === "" ? null : url;
+}
+
+/**
  * Én faktory for api OG worker (D-386: samme provider-instansvalg begge steder, aldri to uavhengige konstruksjoner).
  * - `JARVIS_EMBEDDING_PROVIDER=ollama` (eller satt `JARVIS_EMBEDDING_MODEL`) => `OllamaEmbedding` mot
  *   `JARVIS_EMBEDDING_URL` → `JARVIS_OLLAMA_URL` → `JARVIS_GEMMA_LOCAL_URL` (root, `/v1` strippes).
  * - ellers `LocalHashEmbedding` (fallback uten semantikk - logges som advarsel av kalleren).
  * Resultatet er ALLTID lokalt; faktoryen kan ikke returnere en sky-provider.
  */
-export function createEmbeddingProviderFromEnv(env: EmbeddingEnv = process.env as EmbeddingEnv): EmbeddingProvider {
+export function createEmbeddingProviderFromEnv(env: EmbeddingEnv = process.env as EmbeddingEnv, options: { noRedirect?: boolean } = {}): EmbeddingProvider {
   const provider = (env.JARVIS_EMBEDDING_PROVIDER ?? "").trim().toLowerCase();
   const model = (env.JARVIS_EMBEDDING_MODEL ?? "").trim();
   const wantsOllama = provider === "ollama" || (provider === "" && model !== "");
@@ -211,10 +227,10 @@ export function createEmbeddingProviderFromEnv(env: EmbeddingEnv = process.env a
     }
     return new LocalHashEmbedding();
   }
-  const url = (env.JARVIS_EMBEDDING_URL || env.JARVIS_OLLAMA_URL || env.JARVIS_GEMMA_LOCAL_URL || "").trim();
+  const url = embeddingEndpointFromEnv(env) ?? "";
   if (!url) throw new Error("memory_embedding_url_missing: sett JARVIS_EMBEDDING_URL (eller JARVIS_OLLAMA_URL/JARVIS_GEMMA_LOCAL_URL)");
   const dimRaw = (env.JARVIS_EMBEDDING_DIM ?? "").trim();
   const dim = dimRaw === "" ? undefined : Number.parseInt(dimRaw, 10);
   if (dimRaw !== "" && (!Number.isInteger(dim) || (dim as number) <= 0)) throw new Error("memory_embedding_dim_invalid");
-  return new OllamaEmbedding(url, model || DEFAULT_OLLAMA_EMBEDDING_MODEL, dim ? { dim } : {});
+  return new OllamaEmbedding(url, model || DEFAULT_OLLAMA_EMBEDDING_MODEL, { ...(dim ? { dim } : {}), ...(options.noRedirect === true ? { noRedirect: true } : {}) });
 }

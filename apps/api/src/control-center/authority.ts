@@ -3,9 +3,12 @@ import {
   controlAction, controlItem, controlSection, unknownControlSection,
   type ControlAction, type ControlCenterBuildContext, type ControlCenterDefinition, type ControlCenterParts, type ControlItem, type ControlSection, type ControlStatus
 } from "@jarvis/executive";
+import { CANONICAL_GITHUB_REPO, LEGACY_GITHUB_REPOS, deviceKindHoldsStepUpChannel, githubRepoAliasKey, isUnreviewedStepUpDevice, parseGithubRepoSlug } from "@jarvis/contracts";
+import type { PolicyAuditSinkStats } from "@jarvis/core";
 import { budgetConfigFromEnv } from "@jarvis/model-gateway";
-import { resolveAuthorityMode, type AuthorityConfig, type InfraExecutionGate, type KillSwitch, type OwnerControls } from "@jarvis/policy";
+import { resolveAuthorityMode, type AuthorityConfig, type InfraExecutionGate, type KillSwitch, type OwnerControls, type PolicyAuditStats } from "@jarvis/policy";
 import { allowedReposFromEnv } from "@jarvis/tasks";
+import { autonomyBindBlocker } from "@jarvis/situations";
 import {
   assertManifestInvariants, buildToolManifest, configuredGithubRepo, githubReposUnlocked, parseDockerMutationTargets, parseGceMutationTargets,
   ToolManifestViolationError, type ToolGateway, type ToolManifestEntry
@@ -29,7 +32,7 @@ import {
  *  - Aktive valgfrie policyer (kostnadsbudsjett, dagstak, klasse D-pipeline, credential-binding, step-up) og eksterne begrensninger (GitHub-repo-lås, destinasjons-allowlist, infra-mål).
  *  - Åpne bekreftelser (`action_confirmations`).
  *
- * DEFERRED (ikke stille utelatt): tilbakekall av en autonomi-binding (`situations.clear_autonomy_policy` har ingen HTTP-rute - pause av domenet stopper auto-ACT i mellomtiden), infra-modus-endring herfra og
+ * DEFERRED (ikke stille utelatt): tilbakekall av en autonomi-binding er DEFERRED uten `JARVIS_CONTROL_AUTONOMY_REVOKE=on` (WP-H2: da finnes `executive.revoke_autonomy_binding` på `/executive/mutate` og en knapp per binding i økta sitt eget rom; pause av domenet stopper auto-ACT i mellomtiden), infra-modus-endring herfra og
  * godkjenn/avvis av bekreftelser (utfører en handling; skjer i chat/dashbord der parametrene vises).
  */
 
@@ -37,11 +40,15 @@ import {
 const NON_HEALTH_SPACES = ["personal", "business", "project", "home", "guest", "shared"] as const;
 const MAX_DEVICES = 60;
 
-export interface DeviceRow { device_id: string; person_id: string; kind: string; created_at: string | null; revoked_at: string | null; role: string; active_grants: number; last_grant_at: string | null }
+export interface DeviceRow {
+  device_id: string; person_id: string; kind: string; created_at: string | null; revoked_at: string | null; role: string; active_grants: number; last_grant_at: string | null;
+  /** WP-S1 (JARVIS-111): den lukkede enhetstypen serveren har satt (`devices.device_kind`) og hvem som bestemte den. Utelatt = ikke rapportert (eldre rader/fixturer): vises da ikke. */
+  device_kind?: string; device_kind_source?: string
+}
 
 export async function readDevices(pool: ControlCenterPool, tenantId: string, nowMs: number): Promise<DeviceRow[]> {
   const rows = await tenantRead(pool, tenantId, (query) => query(
-    `SELECT d.device_id, d.person_id, d.kind, d.created_at, d.revoked_at, coalesce(pt.role, 'ukjent') AS role,
+    `SELECT d.device_id, d.person_id, d.kind, d.device_kind, d.device_kind_source, d.created_at, d.revoked_at, coalesce(pt.role, 'ukjent') AS role,
             (SELECT (count(*))::int FROM session_grants g WHERE g.tenant_id = d.tenant_id AND g.device_id = d.device_id AND g.revoked_at IS NULL AND g.expires_at > $2) AS active_grants,
             (SELECT max(g.issued_at) FROM session_grants g WHERE g.tenant_id = d.tenant_id AND g.device_id = d.device_id) AS last_grant_at
        FROM devices d LEFT JOIN person_tenants pt ON pt.person_id = d.person_id AND pt.tenant_id = d.tenant_id
@@ -52,25 +59,26 @@ export async function readDevices(pool: ControlCenterPool, tenantId: string, now
   ));
   return rows.map((r) => ({
     device_id: String(r["device_id"]), person_id: String(r["person_id"]), kind: String(r["kind"]), created_at: toIso(r["created_at"]), revoked_at: toIso(r["revoked_at"]),
-    role: String(r["role"]), active_grants: Number(r["active_grants"] ?? 0), last_grant_at: toIso(r["last_grant_at"])
+    role: String(r["role"]), active_grants: Number(r["active_grants"] ?? 0), last_grant_at: toIso(r["last_grant_at"]),
+    ...(typeof r["device_kind"] === "string" ? { device_kind: r["device_kind"] } : {}), ...(typeof r["device_kind_source"] === "string" ? { device_kind_source: r["device_kind_source"] } : {})
   }));
 }
 
-export interface AutonomyRow { memory_space_id: string; domain: string; tool_id: string; action: string; enabled: boolean; updated_at: string | null }
+export interface AutonomyRow { memory_space_id: string; domain: string; /** WP-G4b K2: `*` = hele domenet (alle eldre bindinger), `rule:<kilde>:<type>` eller `category:<navn>`. Utelatt = `*`. */ scope_key?: string; tool_id: string; action: string; enabled: boolean; updated_at: string | null }
 export interface AutonomyRead { rows: AutonomyRow[]; health_count: number; situation_domains: string[] }
 
 /** Autonomi-policyer (kun handlingens NAVN, aldri parametrene) og domenene situasjoner finnes i. `health` leses kun som antall (isolert rom). */
 export async function readAutonomy(pool: ControlCenterPool, tenantId: string): Promise<AutonomyRead> {
   const main = await tenantSpaceRead(pool, tenantId, NON_HEALTH_SPACES, async (query) => ({
     policies: await query(
-      `SELECT memory_space_id, domain, tool_id, action, enabled, updated_at FROM situation_autonomy_policies WHERE tenant_id = $1 ORDER BY domain, memory_space_id LIMIT 100`, [tenantId]
+      `SELECT memory_space_id, domain, scope_key, tool_id, action, enabled, updated_at FROM situation_autonomy_policies WHERE tenant_id = $1 ORDER BY domain, memory_space_id, scope_key LIMIT 100`, [tenantId]
     ),
     domains: await query(`SELECT DISTINCT domain FROM situations WHERE tenant_id = $1 ORDER BY domain LIMIT 60`, [tenantId])
   }));
   const health = await tenantSpaceRead(pool, tenantId, ["health"], (query) => query(`SELECT (count(*))::int AS n FROM situation_autonomy_policies WHERE tenant_id = $1`, [tenantId]));
   return {
     rows: main.policies.map((r) => ({
-      memory_space_id: String(r["memory_space_id"]), domain: String(r["domain"]), tool_id: String(r["tool_id"]), action: String(r["action"]),
+      memory_space_id: String(r["memory_space_id"]), domain: String(r["domain"]), scope_key: typeof r["scope_key"] === "string" && r["scope_key"] !== "" ? r["scope_key"] : "*", tool_id: String(r["tool_id"]), action: String(r["action"]),
       enabled: Boolean(r["enabled"]), updated_at: toIso(r["updated_at"])
     })),
     health_count: Number(health[0]?.["n"] ?? 0),
@@ -155,9 +163,22 @@ export interface AuthorityCenterDeps {
   ownerControls: Pick<OwnerControls, "listFrozenConnectorsDurable" | "listRevokedCredentialsDurable">;
   killSwitch: Pick<KillSwitch, "currentStateDurable">;
   infraGate?: Pick<InfraExecutionGate, "statusDurable">;
+  /**
+   * WP-K (D-471, JARVIS-053): status for den varige policy-journalen (`JARVIS_POLICY_AUDIT_SINK=db`). Utelatt (journalen er AV) = ingen rad vises og seksjonen er byte-identisk med før.
+   * Kun tellere og sikre etiketter - aldri avgjørelsesinnhold.
+   */
+  policyAudit?: () => { gateway: PolicyAuditStats; sink: PolicyAuditSinkStats };
+  /**
+   * WP-H2: tilby «Tilbakekall autonomi» per binding (`executive.revoke_autonomy_binding`, klasse C, eier-kun, step-up). AV som standard (`JARVIS_CONTROL_AUTONOMY_REVOKE`): uten den er senteret uendret fra H0.
+   * Knappen tilbys kun for bindinger i den innloggede økta sitt EGET minnerom (`clear_autonomy_policy` virker alltid i identitetens eget rom) - bindinger i andre rom vises med en forklaring i stedet.
+   */
+  autonomyRevoke?: boolean;
 }
 
 const kr = (ore: number): string => `${Math.round(ore / 100)} kr`;
+
+/** Vinduet (5 min, samme som sinkens `degraded`) en journal-feil regnes som AKTUELL for Autoritet-senteret. */
+const POLICY_AUDIT_RECENT_MS = 5 * 60_000;
 
 export function createAuthorityCenter(deps: AuthorityCenterDeps): ControlCenterDefinition {
   return {
@@ -229,10 +250,15 @@ export function createAuthorityCenter(deps: AuthorityCenterDeps): ControlCenterD
             detail_no: [
               revokedDevice ? `tilbakekalt ${rel(d.revoked_at)}` : `${d.active_grants} aktive grants`,
               delegated ? "tilhører en annen person (delegert tilgang)" : "din enhet",
+              // WP-S1: typen serveren har satt, og om den er utledet av en gammel etikett (ikke verifisert av deg) eller valgt av deg via billett. `legacy_unknown` kan aldri gi step-up i enforce.
+              d.device_kind === undefined ? "" : `type ${d.device_kind}${d.device_kind_source === undefined ? "" : ` (${d.device_kind_source})`}${d.device_kind === "legacy_unknown" ? " - kan ikke gi step-up i enforce, rull inn på nytt med type" : ""}`,
               current ? "DENNE enheten (kan ikke tilbakekalles herfra)" : "",
               d.last_grant_at ? `sist innlogget ${rel(d.last_grant_at)}` : "aldri innlogget"
             ].filter((x) => x !== "").join(" · "),
-            facts: { kind: d.kind, person_id: d.person_id, role: d.role, delegated, revoked: revokedDevice, active_grants: d.active_grants, enrolled_at: d.created_at, last_grant_at: d.last_grant_at, current_device: current }
+            facts: {
+              kind: d.kind, person_id: d.person_id, role: d.role, delegated, revoked: revokedDevice, active_grants: d.active_grants, enrolled_at: d.created_at, last_grant_at: d.last_grant_at, current_device: current,
+              ...(d.device_kind !== undefined ? { device_kind: d.device_kind, step_up_capable: deviceKindHoldsStepUpChannel(d.device_kind), ...(d.device_kind_source !== undefined ? { device_kind_source: d.device_kind_source } : {}) } : {})
+            }
           }));
           if (!revokedDevice && !current) {
             actions.push(controlAction({
@@ -247,9 +273,18 @@ export function createAuthorityCenter(deps: AuthorityCenterDeps): ControlCenterD
         items.sort(bySeverityThenLabel);
         const active = devicesR.value.filter((d) => d.revoked_at === null);
         const grants = active.reduce((a, d) => a + d.active_grants, 0);
+        // WP-S1 fiks-runde 1 (A-L3): aktive enheter med en step-up-type utledet KUN av en gammel, klient-oppgitt etikett (`legacy_label`, ikke bekreftet av deg) skal gjennomgås FØR `enforce` (runbook WPS1 §7 trinn 3 og 5).
+        // Samme predikat som tellingen i `/infra/status` (`isUnreviewedStepUpDevice`). Antallet vises når enhetene rapporterer type (eldre rader/fixturer uten type gir uendret sammendrag); WARN kun når det er minst én.
+        const kindsReported = devicesR.value.some((d) => d.device_kind !== undefined);
+        const unreviewed = devicesR.value.filter((d) => isUnreviewedStepUpDevice({ device_kind: d.device_kind, device_kind_source: d.device_kind_source, revoked: d.revoked_at !== null })).length;
+        const listTruncated = devicesR.value.length >= MAX_DEVICES;
+        const unreviewedNo = !kindsReported ? "" : unreviewed > 0
+          ? ` Step-up-enheter med type utledet av en gammel etikett (legacy_label): ${listTruncated ? "minst " : ""}${unreviewed} - gjennomgå dem FØR du setter JARVIS_STEPUP_CHANNEL_BINDING=enforce (rull inn på nytt med riktig type, eller bekreft typen; runbook WPS1 §7 trinn 3 og 5).`
+          : " Step-up-enheter med type utledet av en gammel etikett (legacy_label): 0.";
         sections.push(controlSection({
           id: "devices", title_no: "Enheter og tilgang", source: "devices + session_grants (tenant-RLS; nøkler og token vises aldri)", observed_at: nowIso,
-          summary_no: `${active.length} aktive og ${devicesR.value.length - active.length} tilbakekalte enheter; ${grants} aktive grants. Tilbakekall er permanent.`, items
+          summary_no: `${active.length} aktive og ${devicesR.value.length - active.length} tilbakekalte enheter; ${grants} aktive grants. Tilbakekall er permanent.${unreviewedNo}`, items,
+          ...(unreviewed > 0 ? { status: "WARN" as const } : {})
         }));
       } else {
         sections.push(unknownControlSection("devices", "Enheter og tilgang", "devices + session_grants (tenant-RLS)", `kunne ikke leses (${devicesR.category})`));
@@ -262,20 +297,53 @@ export function createAuthorityCenter(deps: AuthorityCenterDeps): ControlCenterD
       if (pausesR.ok) for (const p of pausesR.value) pausedDomains.set(p.domain, p);
       const allPaused = pausedDomains.has("*");
       if (autonomyR.ok) {
+        // WP-G4b fiks-runde 1 (FIX-2/2b, Q-G4-15): «Tilbakekall autonomi» er et DOMENEBREDT tilbakekall: det fjerner ALLE bindinger i (rom, domene) - den domenebrede OG alle regel-/kategoribindinger - i samme transaksjon
+        // (`executive.revoke_autonomy_binding` -> `situations.clear_autonomy_policy` uten skop), så ingen smal binding kan utføre noe etterpå før eieren eksplisitt binder på nytt. Derfor er det ÉN knapp per (rom, domene) med
+        // minst én rad (også når det kun finnes smale rader), og teksten lister alt som fjernes. En enkelt smal binding kan fortsatt fjernes alene med situations.clear_autonomy_policy (rule/category).
+        const groups = new Map<string, typeof autonomyR.value.rows>();
+        for (const r of autonomyR.value.rows) groups.set(`${r.memory_space_id}:${r.domain}`, [...(groups.get(`${r.memory_space_id}:${r.domain}`) ?? []), r]);
         const items: ControlItem[] = autonomyR.value.rows.map((p) => {
           const paused = allPaused || pausedDomains.has(p.domain);
           // Gjennomgang av PR #316 (M-1): kan domene-pausene ikke leses, VET vi ikke om en aktiv binding er stanset - da er den ukjent (aldri «i orden»), og faktaet sier null i stedet for «ikke pauset».
           const pauseUnknown = !pausesR.ok && p.enabled;
+          const ownSpace = p.memory_space_id === ctx.identity.memory_space_id;
+          // WP-G4b K2: en regel-/kategoribinding har egen rad (og egen id).
+          const scopeKey = p.scope_key ?? "*";
+          const scoped = scopeKey !== "*";
+          const itemId = scoped ? `${p.memory_space_id}:${p.domain}:${scopeKey}` : `${p.memory_space_id}:${p.domain}`;
+          // WP-G4b K1 (D-484): en lagret binding til en handling som ikke (lenger) er bindbar til autonom ACT (fysisk, definisjonen erklærer ikke `autonomy_bindable`, eller handlingen er ikke registrert i det hele tatt) utføres ALDRI
+          // og slettes aldri; den vises her så eieren ser at den ikke virker. FIX-10 (review A LOW-3 / B L5): en UKJENT handling gir også WARN (motoren nekter den uansett; tidligere stod den som OK her).
+          const known = deps.toolGateway.get(p.tool_id, p.action) !== undefined;
+          const notBindable = autonomyBindBlocker(p.tool_id, p.action, (t, a) => deps.toolGateway.get(t, a));
+          const inDomain = groups.get(`${p.memory_space_id}:${p.domain}`) ?? [p];
           return controlItem({
-            id: `${p.memory_space_id}:${p.domain}`, label: `${p.domain} (${p.memory_space_id})`, status: pauseUnknown ? "UNKNOWN" : p.enabled && paused ? "WARN" : "OK", observed_at: p.updated_at,
-            detail_no: `${p.tool_id}.${p.action} - ${p.enabled ? "aktiv" : "av"}${paused ? " · domenet er PAUSET (auto-ACT stanset)" : ""}${pauseUnknown ? " · domene-pausene kunne ikke leses (ukjent om domenet er pauset)" : ""} · endret ${rel(p.updated_at)}`,
-            facts: { tool: p.tool_id, action: p.action, risk_class: deps.toolGateway.get(p.tool_id, p.action)?.capability_class ?? "ukjent", enabled: p.enabled, domain_paused: pausesR.ok ? paused : null, space: p.memory_space_id }
+            id: itemId, label: `${p.domain} (${p.memory_space_id})${scoped ? ` · ${scopeKey}` : ""}`, status: pauseUnknown ? "UNKNOWN" : p.enabled && (paused || notBindable !== null) ? "WARN" : "OK", observed_at: p.updated_at,
+            detail_no: `${p.tool_id}.${p.action} - ${p.enabled ? "aktiv" : "av"}${scoped ? ` · gjelder KUN skopet ${scopeKey} (resten av domenet er uberørt; «Tilbakekall autonomi» for domenet fjerner den sammen med resten, eller den fjernes alene med situations.clear_autonomy_policy)` : ""}${paused ? " · domenet er PAUSET (auto-ACT stanset)" : ""}${notBindable !== null ? ` · UTFØRES IKKE autonomt (${notBindable.code === "physical_action_not_bindable" ? "fysisk/kritisk handling" : known ? "definisjonen erklærer ikke handlingen bindbar til autonom ACT" : "handlingen er ikke registrert i verktøyregisteret (ukjent verktøy/handling)"}); bindingen er ikke slettet - fjern eller erstatt den` : ""}${pauseUnknown ? " · domene-pausene kunne ikke leses (ukjent om domenet er pauset)" : ""} · endret ${rel(p.updated_at)}${deps.autonomyRevoke === true && !ownSpace ? ` · tilbakekall krever en økt i rommet «${p.memory_space_id}» (kontrollsenteret tilbakekaller kun bindinger i økta sitt eget rom: ${ctx.identity.memory_space_id})` : ""}`,
+            facts: { tool: p.tool_id, action: p.action, ...(scoped ? { scope: scopeKey } : {}), ...(!scoped && inDomain.length > 1 ? { bindings_in_domain: inDomain.length } : {}), risk_class: deps.toolGateway.get(p.tool_id, p.action)?.capability_class ?? "ukjent", enabled: p.enabled, domain_paused: pausesR.ok ? paused : null, space: p.memory_space_id, ...(notBindable !== null ? { not_bindable: notBindable.code } : {}) }
           });
         });
+        if (deps.autonomyRevoke === true) {
+          const scopeOf = (r: { scope_key?: string | undefined }): string => r.scope_key ?? "*";
+          for (const group of groups.values()) {
+            const first = group[0]!;
+            if (first.memory_space_id !== ctx.identity.memory_space_id) continue;
+            const ordered = [...group].sort((a, b) => (scopeOf(a) === "*" ? "" : scopeOf(a)).localeCompare(scopeOf(b) === "*" ? "" : scopeOf(b), "en"));
+            const hasBroad = ordered.some((r) => scopeOf(r) === "*");
+            // Løftet står FØRST (beskrivelsen kappes ved 400 tegn); selve skoplisten sist.
+            actions.push(controlAction({
+              id: `authority.revoke_autonomy:${first.memory_space_id}:${first.domain}`, label: `Tilbakekall autonomi: ${first.domain}`, endpoint: "/executive/mutate",
+              body: { action: "revoke_autonomy_binding", parameters: { domain: first.domain } },
+              risk_class: riskOf(deps.toolGateway, "executive", "revoke_autonomy_binding"), requires_step_up: actionRequiresStepUp("revoke_autonomy_binding"), reversible: false,
+              description_no: `Fjerner ${ordered.length === 1 ? "bindingen" : `ALLE ${ordered.length} bindingene`} i domenet «${first.domain}» (rommet ${first.memory_space_id}): etterpå utfører Jarvis ingenting selv i domenet (fail-closed) før du binder på nytt. Før-bildet (inkl. parametre) skrives til revisjonssporet først. Gjelder: ${ordered.map((r) => (scopeOf(r) === "*" ? "hele domenet" : scopeOf(r))).join(", ")}.`,
+              rollback_no: "Kan ikke angres herfra: bind domenet på nytt med situations.set_autonomy_policy (én gang per skop; handling og parametre står i før-bildet i revisjonsraden `autonomy_binding.revoke_requested`).",
+              section_id: "autonomy", item_id: hasBroad ? `${first.memory_space_id}:${first.domain}` : `${first.memory_space_id}:${first.domain}:${scopeOf(ordered[0]!)}`
+            }));
+          }
+        }
         items.sort(bySeverityThenLabel);
         sections.push(controlSection({
           id: "autonomy", title_no: "Delegert autonomi (Jarvis handler selv)", source: "situation_autonomy_policies (tenant + minnerom-RLS; parametre vises aldri)", observed_at: nowIso,
-          summary_no: `${items.length} autonomi-bindinger (${autonomyR.value.rows.filter((p) => p.enabled).length} aktive)${autonomyR.value.health_count > 0 ? `; ${autonomyR.value.health_count} i health-rommet (isolert, ikke listet)` : ""}. Pause domenet under «Pauser og tilbakekall» for å stanse auto-ACT; tilbakekall av selve bindingen er DEFERRED (ingen rute).`,
+          summary_no: `${items.length} autonomi-bindinger (${autonomyR.value.rows.filter((p) => p.enabled).length} aktive)${autonomyR.value.health_count > 0 ? `; ${autonomyR.value.health_count} i health-rommet (isolert, ikke listet)` : ""}. Pause domenet under «Pauser og tilbakekall» for å stanse auto-ACT; ${deps.autonomyRevoke === true ? "«Tilbakekall autonomi» fjerner selve bindingen og alle regel-/kategoribindinger i samme domene (kun i økta sitt eget rom; bindinger i health-rommet er isolert og kan ikke tilbakekalles herfra)." : "tilbakekall av selve bindingen er DEFERRED (ingen rute)."}`,
           items
         }));
       } else {
@@ -496,6 +564,38 @@ export function createAuthorityCenter(deps: AuthorityCenterDeps): ControlCenterD
         detail_no: `Alle kontrollhandlinger unntatt de som STOPPER ting krever signert enhetsøkt fra kanalene ${[...STEP_UP_CHANNELS].join(", ")}. Unntatt: ${[...STEP_UP_EXEMPT_ACTIONS].join(", ")}.`,
         facts: { channels: [...STEP_UP_CHANNELS].join(", "), exempt_actions: [...STEP_UP_EXEMPT_ACTIONS].join(", ") }
       }));
+      if (deps.policyAudit !== undefined) {
+        // WP-K (JARVIS-053): journalen er PÅ - vis om den faktisk virker. Mottrykk (full kø) og sink-feil betyr at avgjørelser er levert UTEN å være journalført; selve avgjørelsene er aldri berørt.
+        let audit: ReturnType<NonNullable<AuthorityCenterDeps["policyAudit"]>> | undefined;
+        try {
+          audit = deps.policyAudit();
+        } catch {
+          audit = undefined;
+        }
+        if (audit === undefined) {
+          policyItems.push(controlItem({ id: "policy_audit", label: "Varig policy-journal", status: "UNKNOWN", detail_no: "Statusen kan ikke leses.", facts: {} }));
+        } else {
+          const { gateway: g, sink: k } = audit;
+          // Review L4: statusen følger det AKTUELLE bildet, ikke livstidstellerne. Tidligere ga ENHVER avvisning siden oppstart `WARN` helt til neste omstart - en forbigående kø-overflyt for en uke siden skjulte om journalen
+          // fungerer NÅ. `k.degraded` = siste skriving feilet eller noe ble avvist de siste 5 minuttene; en sink-feil i gatewayen vurderes på samme vindu. Historikken beholdes i teksten og tellerne, ikke i statusen.
+          const lost = k.rejected_full + k.rejected_tenant_cap + k.rejected_invalid + g.sink_failures + g.sink_rejected;
+          const gatewayFailedAt = g.last_failure_at === null ? Number.NaN : Date.parse(g.last_failure_at);
+          const recentGatewayFailure = Number.isFinite(gatewayFailedAt) && nowMs - gatewayFailedAt < POLICY_AUDIT_RECENT_MS;
+          const status = k.degraded || k.pressure === "full" || recentGatewayFailure ? "WARN" : "OK";
+          policyItems.push(controlItem({
+            id: "policy_audit", label: "Varig policy-journal", status,
+            detail_no: status === "OK"
+              ? `PÅ: hver policy-avgjørelse skrives til databasen (${k.written} skrevet siden oppstart, ${k.queued} i kø).${lost > 0 ? ` Tidligere avvik siden oppstart (nå friskmeldt): ${lost} avgjørelser ble ikke journalført.` : ""}`
+              : `PÅ, men svekket: ${k.queued} i kø (${k.pressure}), ${k.rejected_full} avvist fordi køen var full, ${k.rejected_tenant_cap} avvist av tenant-taket, ${k.flush_failures} mislykkede skrivinger${k.last_failure ? ` (${k.last_failure})` : ""}. Avgjørelsene er uendret - men noen er ikke journalført.`,
+            facts: {
+              queued: k.queued, max_queue: k.max_queue, max_per_tenant: k.max_per_tenant, pressure: k.pressure, written: k.written, rejected_full: k.rejected_full, rejected_tenant_cap: k.rejected_tenant_cap,
+              rejected_invalid: k.rejected_invalid, skipped_unattributable: k.skipped_unattributable, flush_failures: k.flush_failures, consecutive_failures: k.consecutive_failures, last_failure: k.last_failure,
+              gateway_sink_failures: g.sink_failures, gateway_sink_rejected: g.sink_rejected
+            },
+            ...(k.last_written_at ? { observed_at: k.last_written_at } : {})
+          }));
+        }
+      }
       const autoApproveOff = deps.env["JARVIS_MEMORY_AUTO_APPROVE"] === "false";
       policyItems.push(controlItem({
         id: "memory_auto_approve", label: "Auto-godkjenning av dine uttrykte minner", status: "OK",
@@ -519,10 +619,18 @@ export function createAuthorityCenter(deps: AuthorityCenterDeps): ControlCenterD
       // ---------------------------------------------------------------------------------------------------------------------------------------------
       const externalItems: ControlItem[] = [];
       const unlocked = githubReposUnlocked(deps.env);
+      // D-479 (JARVIS-117): etter kontobyttet (D-478) kan NAS-en fortsatt ha `JARVIS_GITHUB_REPO` på det gamle, frosne repoet; da virker lesing, men nye endringer havner i det nye repoet. Si det, i stedet for «OK».
+      const lockedRepo = configuredGithubRepo(deps.env);
+      const lockedKey = githubRepoAliasKey(lockedRepo);
+      const legacyRepo = LEGACY_GITHUB_REPOS.some((legacy) => githubRepoAliasKey(legacy) === lockedKey);
       externalItems.push(controlItem({
-        id: "github_repo", label: "GitHub-repo-lås (modellflaten)", status: unlocked ? "WARN" : "OK",
-        detail_no: unlocked ? "ÅPEN: modellen kan nå andre GitHub-repo enn det konfigurerte (JARVIS_GITHUB_ALLOW_OTHER_REPOS)." : `Låst til ${configuredGithubRepo(deps.env)}: en modell styrt av ubetrodd innhold kan ikke nå andre repo med ditt token.`,
-        facts: { repo: configuredGithubRepo(deps.env), other_repos_allowed: unlocked }
+        id: "github_repo", label: "GitHub-repo-lås (modellflaten)", status: unlocked || legacyRepo ? "WARN" : "OK",
+        detail_no: unlocked
+          ? "ÅPEN: modellen kan nå andre GitHub-repo enn det konfigurerte (JARVIS_GITHUB_ALLOW_OTHER_REPOS)."
+          : legacyRepo
+            ? `Låst til ${lockedRepo}, som er det GAMLE repoet fra før kontobyttet (D-478) og må regnes som frosset: nye endringer havner i ${CANONICAL_GITHUB_REPO}. Sett JARVIS_GITHUB_REPO til det nye repoet når credentialen for det er på plass (docs/runbooks/GITHUB_ACCOUNT_MOVE.md).`
+            : `Låst til ${lockedRepo}: en modell styrt av ubetrodd innhold kan ikke nå andre repo med ditt token.`,
+        facts: { repo: lockedRepo, repo_source: parseGithubRepoSlug(deps.env["JARVIS_GITHUB_REPO"]) !== null ? "JARVIS_GITHUB_REPO" : "standard", legacy_repo: legacyRepo, other_repos_allowed: unlocked }
       }));
       try {
         const repos = allowedReposFromEnv({ ...deps.env });

@@ -74,8 +74,9 @@ import { withMemoryTransaction } from "@jarvis/memory";
 import type { MemorySpace } from "@jarvis/contracts";
 // D-121: DEN delte prioriteringsregelen fra `@jarvis/business` - aldri en
 // nesten-lik kopi (se `classifyAttentionBucket` i open-loop-types.ts).
-import { classifyAttentionBucket } from "@jarvis/business";
-import { normalizeChannelIdentifier } from "./normalize.ts";
+import { NON_FINANCE_LOOP_TYPES, classifyAttentionBucket } from "@jarvis/business";
+import { normalizeChannelIdentifier, normalizeE164 } from "./normalize.ts";
+import { PHONE_CHANNELS } from "./types.ts";
 import type {
   AttentionIdentityReach,
   ChannelReach,
@@ -89,9 +90,27 @@ import type {
   CrossChannelCommitmentView,
   IdentityTimelineEntry,
   LinkChannelIdentityInput,
+  LinkExclusiveIdentifiersInput,
+  LinkExclusiveIdentifiersResult,
   MergeIdentitiesInput,
   SplitMergeInput
 } from "./types.ts";
+
+/** Intern: en lenke endte på en identitet/kilde vi ikke forventet (en samtidig skriver utenfor låsen) - hele `linkExclusiveIdentifiers`-transaksjonen rulles tilbake og gir `conflict`. */
+class ExclusiveLinkRace extends Error {
+  constructor() {
+    super("conversation_exclusive_link_race");
+  }
+}
+
+/**
+ * WP-N1b (JARVIS-116 a, K2): valg for tverr-kanal-lesningene. `excludeFinanceDerived` utelater finansavledede åpne løkker (beløp, leverandør, formål i `reason`/`next_action`) FRA SPØRRINGEN - settes av
+ * `ConversationGraphTransport` når en sky-/ukjent modell betjener kallet (`withholdFinanceFromCurrentModel()`). Filteret er en HVITLISTE over kjent ikke-finansielle løkketyper (`NON_FINANCE_LOOP_TYPES`):
+ * en ukjent type utelates (fail-closed). Uten valget er SQL-teksten og parametrene NØYAKTIG som før (eierens egne ruter, oppfølgingsvarsler og tester ser alt).
+ */
+export interface CrossChannelReadOptions {
+  excludeFinanceDerived?: boolean;
+}
 
 export class ConversationGraphService {
   constructor(private readonly pool: pg.Pool) {}
@@ -114,6 +133,25 @@ export class ConversationGraphService {
          JOIN conversation_channel_links l ON l.identity_id = ci.identity_id
          WHERE l.tenant_id = $1 AND l.channel = $2 AND l.channel_identifier = $3 AND l.status = 'active'`,
         [tenantId, channel, normalized]
+      );
+      return rows.length === 1 ? (rows[0] as ConversationIdentity) : null;
+    });
+  }
+
+  /**
+   * WP-G1 (D-463, P1a): EKSAKT E.164-treff på tvers av telefonkanalene (`phone`/`sms`/`whatsapp`). Samme nummer = samme person KUN når alle aktive treff peker på NØYAKTIG én identitet.
+   * To forskjellige identiteter med samme nummer er et reelt identitetskonflikt-signal og gir `null` (ukjent forblir ukjent, Q-26) - aldri et valg av «den første». Nummeret normaliseres
+   * av den delte `normalizeE164` (et nasjonalt nummer uten landnummer avvises: et landnummer gjettes aldri).
+   */
+  async resolveIdentityByPhone(tenantId: string, memorySpace: MemorySpace, rawNumber: string): Promise<ConversationIdentity | null> {
+    const e164 = normalizeE164(rawNumber, { allowBareInternationalDigits: false });
+    if (e164 === null) throw new Error("conversation_invalid_phone_channel_identifier");
+    return withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client) => {
+      const { rows } = await client.query(
+        `SELECT DISTINCT ci.* FROM conversation_identities ci
+         JOIN conversation_channel_links l ON l.identity_id = ci.identity_id AND l.tenant_id = ci.tenant_id
+         WHERE l.tenant_id = $1 AND l.channel = ANY($2::text[]) AND l.channel_identifier = $3 AND l.status = 'active' AND ci.status = 'active'`,
+        [tenantId, [...PHONE_CHANNELS], e164]
       );
       return rows.length === 1 ? (rows[0] as ConversationIdentity) : null;
     });
@@ -190,76 +228,217 @@ export class ConversationGraphService {
     input: LinkChannelIdentityInput
   ): Promise<ConversationChannelLink> {
     const normalized = normalizeChannelIdentifier(input.channel, input.channel_identifier);
-    return withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client) => {
-      let identityId = input.identity_id;
-      if (identityId) {
-        // §11/§12: et oppgitt identity_id MÅ tilhøre DENNE tenanten og være aktivt -
-        // FK alene beviser IKKE tenant-eierskap (RLS-blind FK-sjekk, se filhode).
-        const owned = await client.query(
-          `SELECT 1 FROM conversation_identities WHERE tenant_id = $1 AND identity_id = $2 AND status = 'active'`,
-          [tenantId, identityId]
-        );
-        if ((owned.rowCount ?? 0) === 0) throw new Error("conversation_identity_not_found");
-      } else {
-        // §16: serialiser samtidige foerste-lenke-forsoek for SAMME identifikator -
-        // en transaksjonsskopet advisory-laas, frigitt automatisk ved COMMIT/ROLLBACK.
-        await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
-          `conv:${tenantId}:${input.channel}`,
-          normalized
-        ]);
-        const existing = await client.query(
-          `SELECT identity_id FROM conversation_channel_links
-           WHERE tenant_id = $1 AND channel = $2 AND channel_identifier = $3 AND status = 'active'`,
-          [tenantId, input.channel, normalized]
-        );
-        if (existing.rows.length === 1) {
-          identityId = (existing.rows[0] as { identity_id: string }).identity_id;
-        }
+    return withMemoryTransaction(this.pool, tenantId, [memorySpace], (client) => this.linkChannelIdentityIn(client, tenantId, memorySpace, input, normalized));
+  }
+
+  /** Kroppen til `linkChannelIdentity`, kjørbar i en TRANSAKSJON kalleren eier (`linkExclusiveIdentifiers` lenker flere identifikatorer atomisk). Atferden er uendret. */
+  private async linkChannelIdentityIn(
+    client: pg.PoolClient,
+    tenantId: string,
+    memorySpace: MemorySpace,
+    input: LinkChannelIdentityInput,
+    normalized: string
+  ): Promise<ConversationChannelLink> {
+    let identityId = input.identity_id;
+    if (identityId) {
+      // §11/§12: et oppgitt identity_id MÅ tilhøre DENNE tenanten og være aktivt -
+      // FK alene beviser IKKE tenant-eierskap (RLS-blind FK-sjekk, se filhode).
+      const owned = await client.query(
+        `SELECT 1 FROM conversation_identities WHERE tenant_id = $1 AND identity_id = $2 AND status = 'active'`,
+        [tenantId, identityId]
+      );
+      if ((owned.rowCount ?? 0) === 0) throw new Error("conversation_identity_not_found");
+    } else {
+      // §16: serialiser samtidige foerste-lenke-forsoek for SAMME identifikator -
+      // en transaksjonsskopet advisory-laas, frigitt automatisk ved COMMIT/ROLLBACK.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
+        `conv:${tenantId}:${input.channel}`,
+        normalized
+      ]);
+      const existing = await client.query(
+        `SELECT identity_id FROM conversation_channel_links
+         WHERE tenant_id = $1 AND channel = $2 AND channel_identifier = $3 AND status = 'active'`,
+        [tenantId, input.channel, normalized]
+      );
+      if (existing.rows.length === 1) {
+        identityId = (existing.rows[0] as { identity_id: string }).identity_id;
       }
-      if (input.linked_business_contact_id !== undefined) {
-        const owned = await client.query(
-          `SELECT 1 FROM business_contacts WHERE tenant_id = $1 AND contact_id = $2`,
-          [tenantId, input.linked_business_contact_id]
-        );
-        if ((owned.rowCount ?? 0) === 0) throw new Error("conversation_linked_contact_not_found");
-      }
-      if (input.linked_person_id !== undefined) {
-        const owned = await client.query(
-          `SELECT 1 FROM person_tenants WHERE tenant_id = $1 AND person_id = $2`,
-          [tenantId, input.linked_person_id]
-        );
-        if ((owned.rowCount ?? 0) === 0) throw new Error("conversation_linked_person_not_found");
-      }
-      if (!identityId) {
-        identityId = `conv-id-${randomUUID()}`;
-        await client.query(
-          `INSERT INTO conversation_identities
-             (identity_id, tenant_id, memory_space_id, display_name, linked_business_contact_id, linked_person_id, created_by_person_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            identityId, tenantId, memorySpace,
-            input.display_name ?? null,
-            input.linked_business_contact_id ?? null,
-            input.linked_person_id ?? null,
-            input.created_by_person_id ?? null
-          ]
-        );
-      }
-      const linkId = `conv-link-${randomUUID()}`;
-      const { rows } = await client.query(
-        `INSERT INTO conversation_channel_links
-           (link_id, tenant_id, memory_space_id, identity_id, channel, channel_identifier, confidence, match_method, source_type, source_instance_id, external_id, created_by_person_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         ON CONFLICT (tenant_id, channel, channel_identifier) WHERE status = 'active'
-         DO UPDATE SET confidence = GREATEST(conversation_channel_links.confidence, EXCLUDED.confidence), updated_at = now()
-         RETURNING *`,
+    }
+    if (input.linked_business_contact_id !== undefined) {
+      const owned = await client.query(
+        `SELECT 1 FROM business_contacts WHERE tenant_id = $1 AND contact_id = $2`,
+        [tenantId, input.linked_business_contact_id]
+      );
+      if ((owned.rowCount ?? 0) === 0) throw new Error("conversation_linked_contact_not_found");
+    }
+    if (input.linked_person_id !== undefined) {
+      const owned = await client.query(
+        `SELECT 1 FROM person_tenants WHERE tenant_id = $1 AND person_id = $2`,
+        [tenantId, input.linked_person_id]
+      );
+      if ((owned.rowCount ?? 0) === 0) throw new Error("conversation_linked_person_not_found");
+    }
+    if (!identityId) {
+      identityId = `conv-id-${randomUUID()}`;
+      await client.query(
+        `INSERT INTO conversation_identities
+           (identity_id, tenant_id, memory_space_id, display_name, linked_business_contact_id, linked_person_id, created_by_person_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         [
-          linkId, tenantId, memorySpace, identityId, input.channel, normalized, input.confidence, input.match_method,
-          input.source_type ?? null, input.source_instance_id ?? null, input.external_id ?? null,
+          identityId, tenantId, memorySpace,
+          input.display_name ?? null,
+          input.linked_business_contact_id ?? null,
+          input.linked_person_id ?? null,
           input.created_by_person_id ?? null
         ]
       );
-      return rows[0] as ConversationChannelLink;
+    }
+    const linkId = `conv-link-${randomUUID()}`;
+    const { rows } = await client.query(
+      `INSERT INTO conversation_channel_links
+         (link_id, tenant_id, memory_space_id, identity_id, channel, channel_identifier, confidence, match_method, source_type, source_instance_id, external_id, created_by_person_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       ON CONFLICT (tenant_id, channel, channel_identifier) WHERE status = 'active'
+       DO UPDATE SET confidence = GREATEST(conversation_channel_links.confidence, EXCLUDED.confidence), updated_at = now()
+       RETURNING *`,
+      [
+        linkId, tenantId, memorySpace, identityId, input.channel, normalized, input.confidence, input.match_method,
+        input.source_type ?? null, input.source_instance_id ?? null, input.external_id ?? null,
+        input.created_by_person_id ?? null
+      ]
+    );
+    return rows[0] as ConversationChannelLink;
+  }
+
+  /**
+   * WP-G1 fiks-runde 2 (B-H1 rest, delta-review B): lenker ÉN kildes identifikatorer (f.eks. én Google-kontakts telefoner og e-poster) til ÉN identitet, ATOMISK og uten å binde to personer sammen. Hele jobben (oppløsning, eierkontroll
+   * og skriving) skjer i ÉN transaksjon bak en advisory-lås per (tenant, rom): to samtidige kall (to `contacts_sync`-sider) ser hverandres resultat, og et kall som feiler midtveis ruller alt tilbake (ingen halvt lenket kontakt).
+   * Før lå oppløsningen og eierkontrollen utenfor skrivingen og uten lås - to samtidige synker med en delt telefon kryss-lenket i 7 av 8 forsøk.
+   *
+   * Lenkes KUN når (a) alle identifikatorene er nye, eller (b) alle eksisterende treff peker på ÉN identitet som ingen ANNEN kilde-id (`external_id` med samme `source_type`) allerede har lenker til. Ellers skrives ingenting og svaret er
+   * `conflict` (+ de andre kilde-id-ene). En lenke som likevel havner på en annen identitet/kilde enn forventet (en samtidig skriver UTENFOR låsen, f.eks. en innkommende melding) rulles tilbake og gir også `conflict`.
+   */
+  async linkExclusiveIdentifiers(tenantId: string, memorySpace: MemorySpace, input: LinkExclusiveIdentifiersInput): Promise<LinkExclusiveIdentifiersResult> {
+    if (input.identifiers.length === 0) throw new Error("conversation_no_identifiers");
+    const items = input.identifiers.map((i) => ({ channel: i.channel, normalized: normalizeChannelIdentifier(i.channel, i.identifier) }));
+    try {
+      return await withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client): Promise<LinkExclusiveIdentifiersResult> => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [`conv-exclusive:${tenantId}`, memorySpace]);
+        const identityIds = new Set<string>();
+        for (const item of items) {
+          const channels = (PHONE_CHANNELS as readonly string[]).includes(item.channel) ? [...PHONE_CHANNELS] : [item.channel];
+          const { rows } = await client.query(
+            `SELECT DISTINCT identity_id FROM conversation_channel_links WHERE tenant_id = $1 AND channel = ANY($2::text[]) AND channel_identifier = $3 AND status = 'active'`,
+            [tenantId, channels, item.normalized]
+          );
+          for (const r of rows as Array<{ identity_id: string }>) identityIds.add(r.identity_id);
+        }
+        // Identifikatorene peker på ULIKE identiteter: å feste dem sammen ville slått identitetene sammen.
+        if (identityIds.size > 1) return { status: "conflict", with: [] };
+        let identityId: string | undefined = [...identityIds][0];
+        if (identityId !== undefined) {
+          const owners = await client.query(
+            `SELECT DISTINCT external_id FROM conversation_channel_links
+              WHERE tenant_id = $1 AND identity_id = $2 AND status = 'active' AND source_type = $3 AND external_id IS NOT NULL AND external_id <> $4`,
+            [tenantId, identityId, input.source.source_type, input.source.external_id]
+          );
+          // WP-G1c: eierens uttrykkelig godtatte delte kilder (`allow_shared_with`) er ikke en konflikt; ALLE andre eiere er det fortsatt.
+          const allowed = new Set(input.allow_shared_with ?? []);
+          const blocking = (owners.rows as Array<{ external_id: string }>).map((r) => r.external_id).filter((id) => !allowed.has(id));
+          if (blocking.length > 0) return { status: "conflict", with: blocking };
+        }
+        let linked = 0;
+        for (const item of items) {
+          const link = await this.linkChannelIdentityIn(client, tenantId, memorySpace, {
+            channel: item.channel, channel_identifier: item.normalized, confidence: input.confidence, match_method: input.match_method,
+            source_type: input.source.source_type, external_id: input.source.external_id,
+            ...(input.created_by_person_id !== undefined ? { created_by_person_id: input.created_by_person_id } : {}),
+            ...(identityId !== undefined ? { identity_id: identityId } : input.display_name !== undefined ? { display_name: input.display_name } : {})
+          }, item.normalized);
+          if (identityId === undefined) {
+            // Første lenke i en «alt er nytt»-jobb: kommer raden fra en ANNEN kilde, finnes identifikatoren allerede (en samtidig skriver utenfor låsen).
+            if (link.source_type !== input.source.source_type || link.external_id !== input.source.external_id) throw new ExclusiveLinkRace();
+            identityId = link.identity_id;
+          } else if (link.identity_id !== identityId) {
+            throw new ExclusiveLinkRace();
+          }
+          linked += 1;
+        }
+        return { status: "linked", identity_id: identityId as string, linked };
+      });
+    } catch (err) {
+      if (err instanceof ExclusiveLinkRace) return { status: "conflict", with: [] };
+      throw err;
+    }
+  }
+
+  /**
+   * WP-G1 fiks-runde B-H1: alle lenker (aktive OG tilbakekalte) en bestemt KILDE har satt - f.eks. `google_contacts` + én kontakts ressursnavn. Ren lesing. Brukes til å se hvilke identiteter en annen kontakt allerede har lenket
+   * seg til (en kontaktsynk festet tidligere stille en annen persons identifikatorer til samme identitet), og som grunnlag for `revokeLinksBySource`/`restoreLinksBySource`.
+   */
+  async listLinksBySource(
+    tenantId: string,
+    memorySpace: MemorySpace,
+    source: { source_type: string; external_id: string }
+  ): Promise<ConversationChannelLink[]> {
+    return withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client) => {
+      const { rows } = await client.query(
+        `SELECT * FROM conversation_channel_links WHERE tenant_id = $1 AND source_type = $2 AND external_id = $3 ORDER BY created_at ASC`,
+        [tenantId, source.source_type, source.external_id]
+      );
+      return rows as ConversationChannelLink[];
+    });
+  }
+
+  /**
+   * WP-G1 fiks-runde B-H1: REVERSIBEL «unlink» - tilbakekaller (`status='revoked'`, `revoked_at`) de AKTIVE lenkene en bestemt kilde har satt. Sletter ALDRI en rad og rører aldri en identitet eller en lenke fra en annen kilde;
+   * identifikatoren er da ikke lenger oppløsbar (`resolveIdentityBy*` ser kun aktive lenker). Angres med `restoreLinksBySource`. Tidligere fantes ingen vei tilbake (kun merge/split).
+   */
+  async revokeLinksBySource(
+    tenantId: string,
+    memorySpace: MemorySpace,
+    source: { source_type: string; external_id: string }
+  ): Promise<ConversationChannelLink[]> {
+    return withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client) => {
+      const { rows } = await client.query(
+        `UPDATE conversation_channel_links SET status = 'revoked', revoked_at = now(), updated_at = now()
+          WHERE tenant_id = $1 AND source_type = $2 AND external_id = $3 AND status = 'active' RETURNING *`,
+        [tenantId, source.source_type, source.external_id]
+      );
+      return rows as ConversationChannelLink[];
+    });
+  }
+
+  /**
+   * Angrer `revokeLinksBySource`: gjenaktiverer de tilbakekalte lenkene fra kilden - men aldri en lenke hvis identifikator nå har en annen AKTIV lenke (da ville den stille overstyrt/duplisert en annen persons lenke; den unike
+   * delvise indeksen ville uansett avvist det) eller hvis identiteten er slått sammen bort. Returnerer de gjenopprettede lenkene og hvor mange som ble hoppet over.
+   */
+  async restoreLinksBySource(
+    tenantId: string,
+    memorySpace: MemorySpace,
+    source: { source_type: string; external_id: string }
+  ): Promise<{ restored: ConversationChannelLink[]; skipped: number }> {
+    return withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client) => {
+      const revoked = await client.query(
+        `SELECT count(*)::int AS n FROM conversation_channel_links WHERE tenant_id = $1 AND source_type = $2 AND external_id = $3 AND status = 'revoked'`,
+        [tenantId, source.source_type, source.external_id]
+      );
+      const { rows } = await client.query(
+        `WITH candidates AS (
+           SELECT DISTINCT ON (l.channel, l.channel_identifier) l.link_id
+             FROM conversation_channel_links l
+             JOIN conversation_identities ci ON ci.tenant_id = l.tenant_id AND ci.identity_id = l.identity_id AND ci.status = 'active'
+            WHERE l.tenant_id = $1 AND l.source_type = $2 AND l.external_id = $3 AND l.status = 'revoked'
+              AND NOT EXISTS (SELECT 1 FROM conversation_channel_links a
+                               WHERE a.tenant_id = l.tenant_id AND a.channel = l.channel AND a.channel_identifier = l.channel_identifier AND a.status = 'active')
+            ORDER BY l.channel, l.channel_identifier, l.updated_at DESC
+         )
+         UPDATE conversation_channel_links u SET status = 'active', revoked_at = NULL, updated_at = now()
+           FROM candidates c WHERE u.tenant_id = $1 AND u.link_id = c.link_id RETURNING u.*`,
+        [tenantId, source.source_type, source.external_id]
+      );
+      const total = (revoked.rows[0] as { n: number }).n;
+      return { restored: rows as ConversationChannelLink[], skipped: Math.max(0, total - rows.length) };
     });
   }
 
@@ -486,7 +665,8 @@ export class ConversationGraphService {
     tenantId: string,
     memorySpace: MemorySpace,
     identityId: string,
-    now: number = Date.now()
+    now: number = Date.now(),
+    options: CrossChannelReadOptions = {}
   ): Promise<CrossChannelCommitmentView> {
     return withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client) => {
       const effective = await this.resolveEffectiveIdentityIn(client, tenantId, identityId);
@@ -509,7 +689,7 @@ export class ConversationGraphService {
         return { ...base, resolution: "no_linked_contact" as const, commitments: [] };
       }
       const commitments = await this.commitmentsForContacts(
-        client, tenantId, [effective.linked_business_contact_id], now
+        client, tenantId, [effective.linked_business_contact_id], now, options
       );
       return { ...base, resolution: "resolved" as const, commitments: commitments.map((c) => c.entry) };
     });
@@ -551,10 +731,11 @@ export class ConversationGraphService {
   async crossChannelAttention(
     tenantId: string,
     memorySpace: MemorySpace,
-    now: number = Date.now()
+    now: number = Date.now(),
+    options: CrossChannelReadOptions = {}
   ): Promise<CrossChannelAttentionEntry[]> {
     return withMemoryTransaction(this.pool, tenantId, [memorySpace], async (client) => {
-      const commitments = await this.commitmentsForContacts(client, tenantId, null, now);
+      const commitments = await this.commitmentsForContacts(client, tenantId, null, now, options);
       const contactIds = [...new Set(commitments.map((c) => c.contact_id).filter((id): id is string => id !== null))];
 
       // Kun AKTIVE identiteter: en tombstonet (sammenslaatt) identitet skal
@@ -729,10 +910,12 @@ export class ConversationGraphService {
     client: pg.PoolClient,
     tenantId: string,
     contactIds: string[] | null,
-    now: number
+    now: number,
+    options: CrossChannelReadOptions = {}
   ): Promise<Array<{ contact_id: string | null; entry: CrossChannelCommitmentEntry }>> {
     const scoped = contactIds !== null;
     if (scoped && contactIds.length === 0) return [];
+    const excludeFinance = options.excludeFinanceDerived === true;
 
     const followups = await client.query(
       `SELECT followup_id, contact_id, title, reason, next_action, due_at, priority
@@ -746,8 +929,9 @@ export class ConversationGraphService {
               detection_method, canonical_uri
        FROM business_open_loops
        WHERE tenant_id = $1 AND status = 'open'
-         AND ($2::boolean = false OR contact_id = ANY($3::text[]))`,
-      [tenantId, scoped, contactIds ?? []]
+         AND ($2::boolean = false OR contact_id = ANY($3::text[]))${excludeFinance ? `
+         AND loop_type = ANY($4::text[])` : ""}`,
+      excludeFinance ? [tenantId, scoped, contactIds ?? [], [...NON_FINANCE_LOOP_TYPES]] : [tenantId, scoped, contactIds ?? []]
     );
 
     const toIso = (value: Date | string | null): string | null =>

@@ -152,10 +152,17 @@ export class ChangeLedger {
     return res.rows;
   }
 
-  /** Antall registrerte rader siden `sinceIso` med gitt beslutning og klasse (brukes av budsjettlåsene). */
+  /**
+   * Antall registrerte rader siden `sinceIso` (og høyst NÅ) med gitt beslutning og klasse (brukes av budsjettlåsene).
+   * WP-EV0 fix2 (B-N6): `at <= clock_timestamp()`. Kolonnen `at` kan i dag settes av app-rollen (migrasjon 075; egen pakke SEC3 løser det ved at databasen setter `at`), og en rad datert i år 2999 ville ellers telt i
+   * ALLE fremtidige vinduer og gitt permanent `budget_exhausted` (en fail-closed DoS som ikke kan angres: registeret er append-only). En fremtidsdatert rad telles derfor ikke. Gjenstår (SEC3): en BAKDATERT rad
+   * telles ikke i dagens vindu (undertelling, fail-open - krever en skriver med app-rolle). Bevisst `clock_timestamp()` og ikke `now()`: `at` settes til transaksjonens starttid, så en lang transaksjon som
+   * skriver kan ellers ha en rad nyere enn leserens `now()`.
+   */
   async countSince(sinceIso: string, decisions: readonly LedgerDecision[], classes: readonly string[]): Promise<number> {
     const res = await this.db.query<{ n: string }>(
-      `SELECT count(*)::text AS n FROM evolution_change_ledger WHERE at >= $1::timestamptz AND decision = ANY($2::text[]) AND change_class = ANY($3::text[])`,
+      `SELECT count(*)::text AS n FROM evolution_change_ledger
+        WHERE at >= $1::timestamptz AND at <= clock_timestamp() AND decision = ANY($2::text[]) AND change_class = ANY($3::text[])`,
       [sinceIso, [...decisions], [...classes]]
     );
     return Number(res.rows[0]?.n ?? "0");
